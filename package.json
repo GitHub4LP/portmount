@@ -1,0 +1,25 @@
+{
+  "name": "portmount",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "npm run build:web && cargo build --locked --release",
+    "build:web": "npm run typecheck && node web/build.js",
+    "typecheck": "node web/build-wasm.js && tsc -p tsconfig.json && tsc -p web/worker/tsconfig.json",
+    "test": "npm run build:web && node --test web/compat/rewrite/*.test.js tests/*.test.cjs",
+    "test:browser": "npm run build:web && node --test tests/*.browser.cjs"
+  },
+  "dependencies": {
+    "acorn": "8.19.2",
+    "eslint-scope": "9.1.3",
+    "parse5": "8.1.1",
+    "postcss": "8.5.35",
+    "postcss-value-parser": "4.2.0"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1",
+    "typescript": "7.1.2",
+    "ws": "8.23.4"
+  }
+}

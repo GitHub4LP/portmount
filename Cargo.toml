@@ -1,0 +1,33 @@
+[workspace]
+members = ["rewriter"]
+resolver = "3"
+
+[package]
+name = "portmount"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] }
+base64 = "0.23"
+futures-util = { version = "0.3", features = ["sink"] }
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
+percent-encoding = "2"
+rand = "0.10"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time", "io-util"] }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }
+tower-service = "0.3"
+url = "2"
+
+[profile.release]
+strip = true
+
+[profile.release.package.portmount-rewriter]
+opt-level = "s"
+strip = "none"

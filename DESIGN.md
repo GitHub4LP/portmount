@@ -1,0 +1,49 @@
+# 工作原理与兼容范围
+
+## 请求路径
+
+以 `https://example.com/tools/proxy/8188/` 为例。根路径模式下，应用中的 `/api` 映射到 `/tools/proxy/8188/api`，Rust 服务向 `http://localhost:8188/api` 发起请求。地址栏保留挂载路径。
+
+[页面客户端](web/sw_client.ts)只在应用目录注册 [Service Worker](web/worker/)，保留站点根目录和其他应用的注册。管理页按入口目录生成 `/tools/proxy/{{port}}/`。自定义模板须包含 `{{port}}`，使用同源路径。
+
+- 直接打开应用链接时，服务端暂存该次导航的上游 HTML 响应。浏览器完成初始化后领取同一份响应，避免重复请求。附件和重定向交由浏览器处理。
+- 普通请求通过路径指定端口。隧道将原始路径和查询放入参数 `u`，必要时以 POST 携带原方法 `m`。[路由](src/proxy/route.rs)还原请求，保留路径编码和查询顺序。
+- 标准根路径入口按应用和原始路径处理 [Cookie](src/proxy/cookies.rs)。同一源下的应用仍共享存储和广播频道。服务端会改写 `Origin` 和 `Referer`，上游不能据此识别访问者。
+
+## 根路径兼容
+
+[页面运行时](web/compat/runtime/)和 Service Worker 共用[地址映射](web/compat/address.ts)。前者处理 DOM、导航及动态请求，后者转发请求并改写 HTML、JavaScript 和 CSS。模块入口、预加载与导入共用应用地址，相对依赖以重定向后的响应地址为基准。
+
+[脚本编译器](web/worker/compiler.ts)优先用 [Rust 编写的 WASM 改写器](rewriter/src/)处理外部脚本。它通过 [Oxc](https://oxc.rs/) 分析语法和作用域，按源码字节位置写入修改。遇到未支持的语法或 WebAssembly 不可用时，整份脚本交给 [JavaScript 改写器](web/compat/rewrite/)。内联脚本和页面动态代码也使用后者。
+
+每次请求独立检查访问权限和完整性。只有源码和编译条件均相同时才复用改写结果，排除 `no-store` 和带完整性摘要的请求。
+
+### 兼容边界
+
+- 带[完整性摘要](https://www.w3.org/TR/SRI/)的脚本和样式保留原始字节，由浏览器校验。当 [CSP](https://www.w3.org/TR/CSP3/) 同时限制脚本与基址时，运行时才确定目标的动态导入可能无法匹配相对地址的摘要。连续跳转可能因此提前中止，即使目标模块合法。
+- 未改写的代码、Worker 中的 `location` 和 `import.meta.url` 可能暴露实际挂载路径。
+- 直接嵌入的同源 `about:blank` 和 `srcdoc` iframe 支持链接地址读取、Fetch 和 XHR。`srcdoc` 内的脚本和样式保留原文。跨源或带 `sandbox` 的子文档不做这项适配。
+- 同源 Worker 和 SharedWorker 支持根路径、相对路径和动态导入。Blob Worker 的请求由 Service Worker 转发。`data:` Worker 导入应用模块需使用绝对 URL，目标须允许跨源访问。
+
+## WebSocket
+
+页面通过 `/api/ws-probe` 探测网关能否升级连接。探测失败时，[HTTP 桥接](web/websocket.ts)通过事件流接收消息、按顺序逐条 POST 发送消息。[服务端](src/bridge.rs)与应用之间仍使用 WebSocket。业务握手失败后不会换通道重试。
+
+桥接只适用于页面创建的同源连接。标准根路径入口按原始路径处理 Cookie，基础模式的桥接不携带应用 Cookie。跨源连接和 Worker 内的连接依赖原生升级。若响应头包含 `connect-src` 或 `default-src` 策略，或文档包含 CSP 元标签，页面也保留原生连接。
+
+## 开发和测试
+
+按[构建要求](README.md#从源码构建)安装依赖。`npm test` 生成 WASM 绑定，分别检查页面和 Worker 的 TypeScript 类型，构建服务端嵌入的 `build/web/` 并运行前端测试。
+
+```sh
+npm test
+cargo fmt --all --check
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo clippy -p portmount-rewriter --target wasm32-unknown-unknown --locked -- -D warnings
+```
+
+运行 `npx playwright install chromium` 或将 `CHROMIUM_EXECUTABLE_PATH` 指向本机 Edge，再运行 `npm run test:browser`。浏览器用例在本机启动应用、网关和代理。
+
+- `PORTMOUNT_BINARY` 指定待测可执行文件，省略时从源码构建。
+- `COMPAT_FRAMEWORK_BUNDLE` 指定未配置 `basename` 的 React Router ESM 测试包，省略时跳过对应场景。

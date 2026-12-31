@@ -1,0 +1,54 @@
+"v*.*.*":
+  tag_push:
+    - name: PortMount
+      stages:
+        - name: Test and build
+          image: rust:1.101.0-trixie
+          env:
+            RUSTUP_DIST_SERVER: https://mirrors.cloud.tencent.com/rustup
+            CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+            CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+            CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc-posix
+          script: |
+            set -eu
+            echo "$CNB_BRANCH" | grep -Ex 'v[0-9]+[.][0-9]+[.][0-9]+'
+            sed -Ei 's@https?://deb.debian.org/debian@https://mirrors.cloud.tencent.com/debian@g' /etc/apt/sources.list.d/debian.sources
+            apt-get update
+            apt-get install -y --no-install-recommends gcc-mingw-w64-x86-64-posix
+            rustup component add rustfmt clippy
+            rustup target add wasm32-unknown-unknown x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu
+
+            curl -fsSL --retry 3 https://mirrors.cloud.tencent.com/nodejs-release/v24.24.0/node-v24.24.0-linux-x64.tar.xz -o /tmp/node.tar.xz
+            echo 'e18f625c59096773a08eabc889e41a9b44a265478ca3ad36441b66f8216dde17  /tmp/node.tar.xz' | sha256sum -c -
+            tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+            bindgen=wasm-bindgen-0.2.132-x86_64-unknown-linux-musl
+            curl -fsSL --retry 3 "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/0.2.132/$bindgen.tar.gz" -o /tmp/bindgen.tar.gz
+            echo 'b541dbefbab6f8aa68dd86bc0f52a3877bd5ef042bc851639616536ead9bc630  /tmp/bindgen.tar.gz' | sha256sum -c -
+            tar -xzf /tmp/bindgen.tar.gz -C /usr/local/bin --strip-components=1 "$bindgen/wasm-bindgen"
+
+            npm ci --registry=https://mirrors.cloud.tencent.com/npm/ --no-audit --no-fund
+            npm test
+            cargo fmt --all --check
+            cargo test --workspace --locked
+            cargo clippy --workspace --all-targets --locked -- -D warnings
+            cargo clippy -p portmount-rewriter --target wasm32-unknown-unknown --locked -- -D warnings
+
+            mkdir dist
+            for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl x86_64-pc-windows-gnu; do
+              cargo build --release --locked --target "$target"
+            done
+            cp target/x86_64-unknown-linux-musl/release/portmount dist/portmount-linux-amd64
+            cp target/aarch64-unknown-linux-musl/release/portmount dist/portmount-linux-arm64
+            cp target/x86_64-pc-windows-gnu/release/portmount.exe dist/portmount-windows-amd64.exe
+            cd dist
+            sha256sum portmount-* > SHA256SUMS
+        - name: Create release
+          type: git:release
+          options:
+            overlying: true
+            latest: true
+        - name: Upload assets
+          image: cnbcool/attachments:v1.1.5
+          settings:
+            attachments:
+              - ./dist/*

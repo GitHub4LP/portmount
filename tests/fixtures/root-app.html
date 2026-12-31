@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><title>Root application</title><script src="/root-app.js" defer></script></head>
+<body>
+  <h1 id="route"></h1>
+  <a id="spa" href="/next">SPA navigation</a>
+  <a id="new-tab" href="/other" target="_blank">New tab</a>
+  <a id="download" href="/download.txt" download="note.txt">Download</a>
+  <form id="form" action="/submit" method="post">
+    <input name="item" value="original">
+    <button id="submitter" type="submit" name="action" value="save" formaction="/submit-other">Save</button>
+  </form>
+</body></html>

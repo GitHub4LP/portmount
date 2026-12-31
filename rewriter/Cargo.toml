@@ -1,0 +1,18 @@
+[package]
+name = "portmount-rewriter"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+oxc_allocator = "0.165"
+oxc_ast = "0.165"
+oxc_parser = "0.165"
+oxc_semantic = "0.165"
+oxc_span = "0.165"
+serde_json = "1"
+wasm-bindgen = "0.2"

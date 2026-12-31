@@ -1,0 +1,46 @@
+<!doctype html><html><head>
+<script>window.modules = {}; const early = import('./kind.js');</script>
+<script type="module">
+  import * as dependency from './leaf.mjs';
+  modules.first = [import.meta.url, dependency.url, await early === await import('/module/kind.js')];
+</script>
+<base href="/declared/">
+<script>document.querySelector('base').href = '/prepared/deep/?version=1#part';</script>
+<style id="paths">@import "./palette.css"; @import url("../palette.css?parent#theme") layer(theme);</style>
+<script type="module">
+  import * as dependency from './leaf.mjs';
+  import * as parent from '../leaf.mjs';
+  const original = import.meta.url;
+  const { resolve } = import.meta;
+  Object.defineProperty(import.meta, 'url', { value: 'edited' });
+  const changed = import.meta.url;
+  delete import.meta.url;
+  const relative = '../leaf.mjs';
+  const order = [];
+  const invalid = { toString() { order.push('convert'); throw new Error('specifier'); } };
+  const rejected = import(invalid, (order.push('options'), {}));
+  order.push('returned');
+  try { await rejected; } catch (error) { order.push(error.message); }
+  modules.second = [original, document.baseURI, changed, 'url' in import.meta,
+    resolve(relative), (await import(relative)).url, (await import('../../../../leaf.mjs')).url,
+    dependency === await import('./leaf.mjs'), dependency === await eval('import("./leaf.mjs")'),
+    parent === await import(relative), order];
+</script>
+<script>
+  const base = document.querySelector('base');
+  base.href = '/inserted/';
+  const script = document.createElement('script');
+  script.type = 'module';
+  script.text = 'modules.inserted = [import.meta.url, (await import("./leaf.mjs")).url];';
+  document.head.append(script);
+  base.href = '/';
+</script>
+<style>@import "../palette.css?shallow";</style>
+<script type="module">
+  import * as parent from '../leaf.mjs';
+  modules.root = [parent.url, parent === await import('/leaf.mjs')];
+</script>
+<script>base.href = '/at-execution/';</script>
+<link rel="stylesheet" href="/parser-order.css">
+<script type="module">import { url } from '../leaf.mjs'; modules.last = url;</script>
+</head><body id="parser-tail"></body></html>
