@@ -299,6 +299,9 @@ async function serve(req, res) {
       { 'Content-Security-Policy': `script-src 'self' '${integrityHash('sha256', json)}'; base-uri ${base}; connect-src 'none'` });
   }
   if (logical === '/sri/assets/dynamic.mjs') return send(res, 200, 'application/javascript', dynamicEntry);
+  if (logical === '/sri/mounted') return send(res, 200, 'text/html',
+    `<!doctype html><script type="module" src="./from/delayed.mjs" integrity="${integrityHash('sha384', delayedEntry)}"></script>`,
+    { 'Content-Security-Policy': "script-src 'self'" });
   if (logical === '/sri/assets/delayed.mjs') {
     await beforeDelayedModule?.();
     return send(res, 200, 'application/javascript', delayedEntry);
@@ -456,28 +459,34 @@ function forwardUpgrade(req, socket, head, port, target) {
   forward.on('error', () => socket.destroy()); forward.end();
 }
 
-before(async () => {
+async function startPortMount(args = []) {
   let binary = process.env.PORTMOUNT_BINARY || process.env.PROXY_TOOLKIT_BINARY;
   if (!binary) {
     const messages = execFileSync('cargo', ['build', '--locked', '--message-format=json-render-diagnostics'],
       { cwd: path.join(__dirname, '..'), encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] });
     binary = messages.trim().split('\n').map(line => JSON.parse(line)).find(item => item.executable)?.executable;
   }
+  const child = spawn(binary, ['--host', '127.0.0.1', '--port', '0', ...args], { stdio: ['ignore', 'ignore', 'pipe'] });
+  let log = '';
+  child.stderr.on('data', data => { log = (log + data).slice(-8000); });
+  for (let i = 0; ; i++) {
+    const port = /^Listening on 127\.0\.0\.1:(\d+)\r?\n/.exec(log)?.[1];
+    if (port) return { child, port: Number(port) };
+    if (i === 100 || child.exitCode !== null) {
+      child.kill();
+      throw new Error('PortMount startup failed: ' + log);
+    }
+    await pause(30);
+  }
+}
+
+before(async () => {
   upstream = http.createServer((req, res) => serve(req, res).catch(error => res.destroy(error)));
   const upstreamPort = await listen(upstream);
   upstreamOrigin = `http://localhost:${upstreamPort}`;
   prefix = `/gate/proxy/${upstreamPort}/`;
-  const reservation = http.createServer();
-  const proxyPort = await listen(reservation);
-  await close(reservation);
-  proxy = spawn(binary, ['--port', String(proxyPort)], { stdio: ['ignore', 'ignore', 'pipe'] });
-  let log = '';
-  proxy.stderr.on('data', data => { log = (log + data).slice(-8000); });
-  for (let i = 0; ; i++) {
-    if (i === 100 || proxy.exitCode !== null) throw new Error('Proxy startup failed: ' + log);
-    try { await fetch(`http://127.0.0.1:${proxyPort}/api/service-info`, { signal: AbortSignal.timeout(200) }); break; }
-    catch { await pause(30); }
-  }
+  const { child, port: proxyPort } = await startPortMount();
+  proxy = child;
   upstream.on('upgrade', (req, socket, head) => {
     requests.push({ path: new URL(req.url, upstreamOrigin).pathname, url: req.url, method: 'GET',
       platform: /(?:^|;\s*)fixture-ws=/.test(req.headers.cookie || ''),
@@ -561,9 +570,18 @@ test('the manager shows the mode after a direct visit and can disable proxying',
   const context = await browser.newContext();
   t.after(() => context.close());
   const page = await context.newPage();
+  // A registration without settings must not bypass direct startup.
+  await page.goto(origin + '/gate/');
+  await page.evaluate(async scope => {
+    await app.pending;
+    await SwClient.registerServiceWorker('/gate/unified_service_worker.js?basic', scope);
+  }, prefix);
+  await stopWorker(context, page);
+  const start = requests.length;
   await page.goto(origin + prefix + 'dir/page', { waitUntil: 'commit' });
   await page.waitForFunction(() => !!window.rootApplication, null, { timeout: 10000 });
   assert.equal(await page.evaluate(() => rootApplication.snapshot().path), '/dir/page');
+  assert.equal(requests.slice(start).filter(r => r.path === '/dir/page').length, 1);
   await page.close();
 
   const control = await context.newPage();
@@ -577,6 +595,40 @@ test('the manager shows the mode after a direct visit and can disable proxying',
   await control.waitForFunction(async () => !(await navigator.serviceWorker.getRegistrations()).length);
   await control.reload();
   assert.equal(await mode.inputValue(), 'none');
+});
+
+test('manager tabs follow mode changes and removing an open port does not reopen it', { timeout: 30000 }, async t => {
+  const context = await browser.newContext();
+  t.after(() => context.close());
+  context.setDefaultTimeout(6000);
+  const first = await context.newPage(), second = await context.newPage();
+  const port = new URL(upstreamOrigin).port;
+  await first.goto(origin + '/gate/');
+  await first.locator('#addPortBtn').click();
+  await first.locator('#addPortInput').fill(port);
+  await first.locator('#addPortInput').press('Enter');
+  const mode = page => page.locator('.proxy-mode-select');
+  assert.equal(await mode(first).inputValue(), 'none');
+  await second.goto(origin + '/gate/');
+  assert.equal(await mode(second).inputValue(), 'none');
+  await mode(first).selectOption('root');
+  await first.evaluate(() => app.pending);
+  await second.evaluate(() => app.update());
+  assert.equal(await mode(second).inputValue(), 'root');
+  await mode(second).selectOption('subpath');
+  await first.waitForFunction(() => document.querySelector('.proxy-mode-select').value === 'subpath');
+  await mode(first).selectOption('root');
+  await second.waitForFunction(() => document.querySelector('.proxy-mode-select').value === 'root');
+  const live = await context.newPage();
+  await live.goto(origin + prefix + 'dir/page');
+  assert.equal(await live.evaluate(() => rootApplication.snapshot().path), '/dir/page');
+  const start = requests.length;
+  await second.locator('.action-btn').click();
+  await mode(first).waitFor({ state: 'detached' });
+  await first.evaluate(() => app.update());
+  assert.equal(await first.evaluate(async () => (await navigator.serviceWorker.getRegistrations()).length), 0);
+  assert.equal(await mode(second).count(), 0);
+  assert.ok(!requests.slice(start).some(r => r.path === '/dir/page'));
 });
 
 test('the manager loads compatibility code by mode and preserves the app URL on switches', { timeout: 30000 }, async t => {
@@ -589,8 +641,16 @@ test('the manager loads compatibility code by mode and preserves the app URL on 
   const control = await context.newPage();
   control.setDefaultTimeout(8000);
   const port = new URL(upstreamOrigin).port;
+  await control.addInitScript(port => {
+    localStorage.setItem('manual_proxy_template', '/old/{{port}}/');
+    localStorage.setItem('forwarded_ports', JSON.stringify([Number(port)]));
+    localStorage.setItem('port_strategies', JSON.stringify({ [port]: 'root' }));
+  }, port);
   await control.goto(origin + '/gate/');
   await control.locator('#addPortBtn').click();
+  assert.equal(await control.locator('.proxy-mode-select').count(), 0);
+  assert.equal(await control.locator('#templateDisplay').textContent(), '/gate/proxy/{{port}}/');
+  assert.equal(await control.locator('#templateSwitch').isVisible(), false);
   await control.locator('#addPortInput').fill(port);
   await control.locator('#addPortInput').press('Enter');
   const mode = control.locator('.proxy-mode-select');
@@ -601,7 +661,7 @@ test('the manager loads compatibility code by mode and preserves the app URL on 
   for (const strategy of ['subpath', 'tunnel', 'hybrid', 'root']) {
     await mode.selectOption(strategy);
     await control.waitForFunction(({port, strategy}) =>
-      JSON.parse(localStorage.getItem('port_strategies'))?.[port] === strategy, {port, strategy});
+      JSON.parse(localStorage.getItem(app.strategyKey))?.[port] === strategy, {port, strategy});
     assert.deepEqual(await registrations(), [origin + prefix]);
     assert.equal(assets.some(url => url.startsWith('/gate/compat/compiler.js')), strategy === 'root');
   }
@@ -613,6 +673,140 @@ test('the manager loads compatibility code by mode and preserves the app URL on 
   await mode.selectOption('none');
   await control.waitForFunction(async () => !(await navigator.serviceWorker.getRegistrations()).length);
 });
+
+for (const template of ['/workspace/team/ports/{{port}}/', '/tools/proxy/{{port}}/']) {
+  test('startup template and on-demand proxy: ' + template, { timeout: 30000 }, async t => {
+    const { child, port } = await startPortMount(['--template', template]);
+    t.after(() => child.kill());
+    const appPort = new URL(upstreamOrigin).port;
+    const mount = template.replace('{{port}}', appPort);
+    const local = '/tools/proxy/' + appPort + '/';
+    const traffic = [];
+    const gateway = http.createServer((req, res) => {
+      traffic.push(req.url);
+      const app = req.url.startsWith(mount);
+      if (!app && !req.url.startsWith('/tools/')) return send(res, 404, 'text/plain', '');
+      const path = req.url.slice(app ? mount.length - 1 : '/tools'.length);
+      const fwd = http.request({ host: '127.0.0.1', port: app ? appPort : port, path,
+        method: req.method, headers: req.headers }, response => {
+        res.writeHead(response.statusCode, response.headers);
+        response.pipe(res);
+      });
+      fwd.on('error', () => res.destroy());
+      req.pipe(fwd);
+    });
+    gateway.on('upgrade', (req, socket, head) => {
+      traffic.push(req.url);
+      if (req.url.startsWith(mount)) return forwardUpgrade(req, socket, head, appPort, req.url.slice(mount.length - 1));
+      socket.destroy();
+    });
+    const site = 'http://127.0.0.1:' + await listen(gateway);
+    t.after(() => close(gateway));
+    const context = await browser.newContext();
+    t.after(() => context.close());
+    const control = await context.newPage();
+    control.setDefaultTimeout(10000);
+    await control.addInitScript(() => localStorage.setItem('manual_proxy_template', '/old/{{port}}/'));
+    await control.goto(site + '/tools/');
+    const mode = control.locator('.proxy-mode-select');
+    const link = control.locator('#templateSwitch');
+    const add = async (value = appPort) => {
+      await control.locator('#addPortBtn').click();
+      await control.locator('#addPortInput').fill(value);
+      await control.locator('#addPortInput').press('Enter');
+      await control.evaluate(() => app.pending);
+    };
+    if (mount === local) {
+      // The gateway now serves a path previously managed by the built-in proxy.
+      await control.evaluate(async scope => {
+        await app.pending;
+        const reg = await SwClient.registerServiceWorker('/tools/unified_service_worker.js', scope);
+        await SwClient.configureServiceWorker(reg.active, { strategy: 'root', builtin: true });
+      }, mount);
+      await control.reload();
+      await control.evaluate(() => app.pending);
+      assert.equal(await mode.count(), 0);
+      assert.equal(await control.evaluate(async scope =>
+        !!await navigator.serviceWorker.getRegistration(scope), mount), false);
+    }
+    await add();
+    assert.equal(await mode.inputValue(), 'none');
+    await mode.selectOption('root');
+    await control.evaluate(() => app.pending);
+    assert.equal(await mode.inputValue(), 'root');
+    assert.equal(await control.evaluate(async scope => {
+      const reg = await navigator.serviceWorker.getRegistration(scope);
+      return (await SwClient.getServiceWorkerConfig(reg.active)).builtin;
+    }, mount), false);
+    assert.equal(await control.locator('#templateDisplay').textContent(), template);
+    assert.equal(await control.locator('.status-dot').count(), 0);
+    assert.equal(await control.locator('.address-link').getAttribute('href'), site + mount);
+    assert.deepEqual(await mode.locator('option').evaluateAll(opts => opts.map(o => o.value)), ['none', 'subpath', 'root']);
+    const page = await context.newPage();
+    const first = requests.length;
+    await page.goto(site + mount + 'dir/page');
+    assert.equal(requests.slice(first).find(r => r.path === '/dir/page').mode, 'navigate');
+    assert.equal(await page.evaluate(() => rootApplication.snapshot().path), '/dir/page');
+    assert.equal(await page.evaluate(async () => (await rootApplication.module('/final/main.mjs')).value), 42);
+    assert.equal(await page.evaluate(async () => (await rootApplication.request('/encoded/a%2Fb/data?x=%2F')).value.url),
+      '/encoded/a%2Fb/data?x=%2F');
+    assert.equal((await echoSocket(page)).code, 3001);
+    await page.click('#spa');
+    assert.equal(page.url(), site + mount + 'next');
+    const scripts = traffic.length;
+    for (const [dir, mismatch] of [['assets', false], ['from', false], ['from', true]]) {
+      await page.goto(site + mount + 'page');
+      const result = await page.evaluate(async ({ dir, integrity }) => {
+        const src = '/sri/' + dir + '/entry.mjs';
+        const loaded = await new Promise(resolve => {
+          const el = document.createElement('script');
+          el.type = 'module'; el.integrity = integrity; el.src = src;
+          el.onload = () => resolve(true); el.onerror = () => resolve(false);
+          document.head.append(el);
+        });
+        return [loaded && (await import(src)).same, window.sriRuns || 0, window.leafRuns || 0];
+      }, { dir, integrity: assetIntegrity('entry.mjs', mismatch) });
+      assert.deepEqual(result, mismatch ? [false, 0, 0] : [true, 1, 1], dir);
+    }
+    assert.equal(traffic.slice(scripts).filter(url => url.endsWith('/sri/assets/leaf.mjs')).length, 2);
+    await page.goto(site + mount + 'sri/mounted');
+    assert.deepEqual(await page.evaluate(() => loadAgain('./leaf.mjs?v=%2f#one')),
+      [true, site + '/sri/assets/leaf.mjs?v=%2f#one', 1]);
+    assert.ok(!traffic.some(url => url.startsWith(mount + mount.slice(1))));
+    assert.ok(traffic.includes(mount + 'final/main.mjs'));
+    assert.ok(traffic.includes(mount + 'account/echo%2Fchat?a=%2f&a=2'));
+    assert.ok(!traffic.some(url => url.startsWith('/tools/api/') && url !== '/tools/api/service-info'));
+    assert.ok(!traffic.some(url => url.includes('__pt_root')));
+    if (mount === local) {
+      assert.equal(await link.isVisible(), false);
+      return;
+    }
+    assert.ok(!traffic.some(url => url.startsWith('/tools/proxy/')));
+    await link.click();
+    await add();
+    assert.equal(await mode.inputValue(), 'none');
+    assert.equal(await control.locator('.address-link').getAttribute('href'), site + local);
+    await mode.selectOption('tunnel');
+    await control.evaluate(() => app.pending);
+    const trial = await context.newPage();
+    await trial.goto(site + local + 'page');
+    const mark = requests.length;
+    const result = await trial.evaluate(async () => (await fetch('/final/echo?x=%2F', { method: 'PATCH', body: 'once' })).json());
+    assert.deepEqual(result, { method: 'PATCH', body: 'once' });
+    assert.equal(requests.slice(mark).filter(r => r.url === '/final/echo?x=%2F').length, 1);
+    assert.ok(traffic.some(url => url.startsWith(local.slice(0, -1) + '?u=') && url.includes('m=PATCH')));
+    await link.click();
+    assert.equal(await mode.inputValue(), 'root');
+    assert.equal(await control.locator('.address-link').getAttribute('href'), site + mount);
+    const other = appPort === '8188' ? '7860' : '8188';
+    await add(other);
+    await control.locator(`tr[data-port="${appPort}"] .action-btn`).click();
+    await control.evaluate(() => app.pending);
+    assert.deepEqual(await control.locator('tr[data-port]').evaluateAll(rows => rows.map(r => r.dataset.port)), [other]);
+    await link.click();
+    assert.equal(await mode.inputValue(), 'tunnel');
+  });
+}
 
 async function echoSocket(page) {
   return page.evaluate(() => new Promise((resolve, reject) => {
@@ -660,7 +854,7 @@ test('WebSocket: direct visits and manager settings preserve message order when 
         await page.locator('#addPortInput').fill(new URL(upstreamOrigin).port);
         await page.locator('#addPortInput').press('Enter');
         await page.locator('.proxy-mode-select').selectOption('root');
-        await page.waitForFunction(port => JSON.parse(localStorage.getItem('port_strategies'))?.[port] === 'root',
+        await page.waitForFunction(port => JSON.parse(localStorage.getItem(app.strategyKey))?.[port] === 'root',
           new URL(upstreamOrigin).port);
       } else if (blocked && strategy !== 'auto') {
         await page.goto(origin + '/gate/control');
@@ -1689,9 +1883,10 @@ test('root: background images preserve requests, CSSOM and SVG fragments across 
 test('concurrent tabs opening the same URL each receive their own initial response', { timeout: 45000 }, async t => {
   for (const direct of [false, true]) {
     const context = await browser.newContext(); t.after(() => context.close());
-    if (direct) await context.addInitScript(port => {
-      localStorage.setItem('port_strategies', JSON.stringify({ [port]: 'none' }));
-    }, new URL(upstreamOrigin).port);
+    await context.addInitScript(({port, direct}) => {
+      const key = direct ? 'port_strategies:builtin:/gate/proxy/{{port}}/' : 'port_strategies';
+      localStorage.setItem(key, JSON.stringify({ [port]: 'none' }));
+    }, {port: new URL(upstreamOrigin).port, direct});
     const url = origin + prefix + 'first-document?view=both#target';
     const start = requests.length;
     const pages = await Promise.all(['A', 'B'].map(async tab => {
@@ -2213,7 +2408,7 @@ async function configure(page, strategy, configuration = {}) {
       channel.port1.onmessage = event => { clearTimeout(timer); resolve(event.data); };
       registration.active.postMessage({ type: 'CONFIGURE', data: {
         strategy, decodeDepth: 0, slashExtraDecoding: false, wsFallback: false,
-        urlTemplate: '/gate/proxy/{{port}}/', ...configuration
+        builtin: true, ...configuration
       } }, [channel.port2]);
     });
   }, { prefix, strategy, configuration });
@@ -2381,6 +2576,14 @@ for (const strategy of ['subpath', 'tunnel']) test(strategy, { timeout: 30000 },
       return location.pathname;
     });
     assert.equal(pathname, prefix + 'after-restart');
+  });
+
+  await t.test('HTML with implicit html and head elements keeps standards mode and navigation', async () => {
+    await page.goto(origin + prefix + 'worker/page');
+    assert.deepEqual(await page.evaluate(() => {
+      history.pushState(null, '', '/implicit');
+      return [document.title, document.compatMode, location.pathname];
+    }), ['Workers', 'CSS1Compat', prefix + 'implicit']);
   });
 
   await t.test('reapplying settings skips reload and re-registering starts with a clean configuration', async () => {

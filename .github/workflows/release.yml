@@ -1,0 +1,27 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    concurrency: release-${{ github.ref }}
+    runs-on: ubuntu-latest
+    container: rust:trixie
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test and build
+        run: sh scripts/release.sh "$GITHUB_REF_NAME"
+      - name: Publish release
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
+        with:
+          name: PortMount ${{ github.ref_name }}
+          files: dist/*
+          fail_on_unmatched_files: true

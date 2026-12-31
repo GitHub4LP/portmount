@@ -1,17 +1,19 @@
-import { encodeProxyPath, hasEncodedChars, querySuffix, withoutFragment } from '../paths.ts';
+import { defaultTemplate, encodeProxyPath, hasEncodedChars, portFromScope, querySuffix, withoutFragment } from '../paths.ts';
 import { CONFIG_CACHE, normalizeConfiguration, type Configuration, type Command, type Acknowledgement, type FirstDocument } from '../protocol.ts';
 import { compileScript, type ModuleFetch, type RewriteOptions } from './compiler.ts';
 
 declare const self: ServiceWorkerGlobalScope;
 type AddressSpace = ReturnType<typeof ProxyToolkitCompat.createAddressSpace>;
 type Integrity = { integrity: string };
-type Resource = { canonical?: boolean | Integrity; inspect?: Client | undefined; worker?: boolean; frame?: boolean; encoding?: string | undefined };
+type Resource = { canonical?: boolean | Integrity; inspect?: Client | undefined; worker?: boolean; frame?: boolean;
+    mounted?: boolean; encoding?: string | undefined };
 type ResourceDecision = boolean | 'blocked' | Integrity;
 type Query =
     | { type: 'PT_FRAME_CLIENTS' | 'PT_BLOB_WORKERS' }
-    | { type: 'PT_CANONICAL_RESOURCE'; urls: string[]; modulePossible: boolean; integrity: string; destination: RequestDestination }
+    | { type: 'PT_MODULE_REDIRECT'; url: string }
+    | { type: 'PT_CANONICAL_RESOURCE'; urls: string[]; referrer: string; modulePossible: boolean; integrity: string; destination: RequestDestination }
     | ({ type: 'PT_MODULE_IMPORTS'; urls: string[]; referrer: string } & ModuleFetch);
-type Reply = ResourceDecision | { canonical: ResourceDecision; inspect: boolean; encoding?: string } | string[] | null;
+type Reply = ResourceDecision | { canonical: ResourceDecision; inspect: boolean; mounted?: boolean; encoding?: string } | string[] | null;
 interface DocumentOptions extends RewriteOptions {
     styleClient: string;
     runtimeModuleIntegrity?: string;
@@ -24,6 +26,8 @@ interface DocumentOptions extends RewriteOptions {
 
 const scriptUrl = new URL(self.location.href);
 const scope = new URL(self.registration.scope).pathname;
+const serviceBase = new URL('.', scriptUrl).pathname.slice(0, -1);
+const localPort = portFromScope(scope, defaultTemplate(serviceBase));
 const compatBase = new URL('./compat/', scriptUrl);
 // Match exact bootstrap URLs to avoid collisions with application files.
 const bootstrapURL = (name: string) => new URL(name + '?__pt_bootstrap', compatBase).href;
@@ -80,13 +84,14 @@ async function canonicalResource(event: FetchEvent): Promise<Resource> {
     if (!event.clientId || (client && client.type !== 'window')) return { canonical: native };
     const modulePossible = corsScript(request);
     // FetchEvent may omit integrity metadata held by the HTML loader.
-    const reply = await askDocument(client, { type: 'PT_CANONICAL_RESOURCE', urls: [request.url],
+    const reply = await askDocument(client, { type: 'PT_CANONICAL_RESOURCE', urls: [request.url], referrer: request.referrer,
         modulePossible, integrity: request.integrity, destination: request.destination });
     const wrapped = !!reply && typeof reply === 'object' && 'canonical' in reply;
     const decision = wrapped ? reply.canonical : reply;
     const inspect = wrapped && reply.inspect ? client : undefined;
+    const mounted = !proxyPort && wrapped && reply.mounted === true;
     if (modulePossible && !native && url.origin === self.location.origin &&
-        decision && typeof decision === 'object' && 'integrity' in decision && typeof decision.integrity === 'string' && decision.integrity.trim()) return { canonical: decision };
+        decision && typeof decision === 'object' && 'integrity' in decision && typeof decision.integrity === 'string' && decision.integrity.trim()) return { canonical: decision, mounted };
     if (decision === 'blocked' || (modulePossible && typeof decision !== 'boolean')) {
         throw new TypeError('Cannot establish import map integrity for this module URL');
     }
@@ -94,10 +99,10 @@ async function canonicalResource(event: FetchEvent): Promise<Resource> {
         const name = canonicalCachePrefix + event.clientId;
         if (!await caches.has(name) ||
             !await caches.match(await firstRecord('resource', withoutFragment(url.href)), { cacheName: name })) {
-            return { canonical: false, inspect, encoding: wrapped ? reply.encoding : undefined };
+            return { canonical: false, inspect, mounted, encoding: wrapped ? reply.encoding : undefined };
         }
     }
-    return { canonical: true, inspect };
+    return { canonical: true, inspect, mounted };
 }
 
 // The last valid response policy overrides the referring script's policy.
@@ -121,10 +126,10 @@ function prepareImports(client: Client, request: Request, options: ModuleFetch, 
     return askDocument(client, { type: 'PT_MODULE_IMPORTS', referrer: request.url, urls, ...options });
 }
 
-let strategy: Configuration['strategy'] = 'none';
+let strategy: Configuration['strategy'] | undefined;
 let decodeDepth = 0;
 let slashExtraDecoding = false;
-let urlTemplate = '';
+let proxyPort: number | null = null;
 let wsFallback = false;
 
 const FIRST_CACHE = 'proxy-toolkit-first-navigation-v1';
@@ -133,16 +138,10 @@ const documentKey = self.registration.scope + '?__pt_document=';
 const applicationClients = new Set<string>();
 let nextDocumentSweep = 0;
 
-function standardEntry() {
-    const port = extractPortFromScope(scope, urlTemplate);
-    return port && new URL(`./proxy/${port}/`, scriptUrl).pathname === scope;
-}
-
 function bridgeEndpoint(policy = '') {
     // Keep native CSP checks when HTTP and WebSocket policies may differ.
     if (!wsFallback || /(?:^|[;,])\s*(?:connect-src|default-src)(?=[\s;,]|$)/i.test(policy)) return null;
-    const port = extractPortFromScope(scope, urlTemplate);
-    return port ? new URL(`./proxy/${port}`, scriptUrl).href : null;
+    return proxyPort ? new URL(`./proxy/${proxyPort}`, scriptUrl).href : null;
 }
 
 // A navigation may commit before its client becomes visible.
@@ -160,7 +159,7 @@ async function sweepDocuments(cache: Cache, now: number) {
 
 // Only marked application responses opt in. The gateway still controls access.
 async function applicationDocument(event: FetchEvent, response: Response) {
-    if (!standardEntry()) return true;
+    if (!proxyPort) return true;
     if (response.headers.get(documentHeader) !== 'application') return false;
     const id = event.resultingClientId;
     if (id && response.body !== null && !nullBody(event.request, response) &&
@@ -186,7 +185,7 @@ async function rememberApplicationClient(event: FetchEvent, id: string) {
 
 async function isApplicationClient(event: FetchEvent) {
     const id = event.clientId;
-    if (!id || event.request.mode === 'navigate' || !standardEntry() || applicationClients.has(id)) return true;
+    if (!id || event.request.mode === 'navigate' || !proxyPort || applicationClients.has(id)) return true;
     const cache = await caches.open(FIRST_CACHE);
     if (await cache.match(documentKey + encodeURIComponent(id))) {
         applicationClients.add(id);
@@ -219,17 +218,26 @@ let configurationQueue: Promise<unknown> = restoreConfiguration().catch(error =>
 });
 
 function currentConfiguration(): Configuration {
-    return { strategy, decodeDepth, slashExtraDecoding, urlTemplate, wsFallback };
+    return { strategy: strategy ?? 'none', decodeDepth, slashExtraDecoding, builtin: proxyPort !== null, wsFallback };
+}
+
+function scopeConfiguration(data: Partial<Configuration>) {
+    const config = normalizeConfiguration(data);
+    // A platform mount may have the same spelling as a built-in route.
+    if (config.builtin && localPort) return config;
+    const strategy = config.strategy === 'tunnel' || config.strategy === 'hybrid' ? 'none' : config.strategy;
+    return normalizeConfiguration({ strategy, builtin: false });
 }
 
 function applyConfiguration(config: Configuration) {
-    ({ strategy, decodeDepth, slashExtraDecoding, urlTemplate, wsFallback } = config);
+    ({ strategy, decodeDepth, slashExtraDecoding, wsFallback } = config);
+    proxyPort = config.builtin ? localPort : null;
 }
 
 async function restoreConfiguration() {
     const cache = await caches.open(CONFIG_CACHE);
     const response = await cache.match(self.registration.scope);
-    applyConfiguration(normalizeConfiguration(response ? await response.json() : {}));
+    applyConfiguration(scopeConfiguration(response ? await response.json() : {}));
     configurationError = undefined;
 }
 
@@ -238,52 +246,8 @@ async function awaitConfiguration(pending = configurationQueue) {
     if (configurationError) throw configurationError;
 }
 
-function extractPortFromScope(scopePath: string, template: string) {
-    if (!template) return null;
-    let tplPath = template;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(template)) {
-        try { tplPath = new URL(template).pathname; } catch (e) { return null; }
-    }
-    const escaped = tplPath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const regexStr = escaped.replace('\\{\\{port\\}\\}', '(\\d+)');
-    const match = scopePath.match(new RegExp('^' + regexStr));
-    if (match && match[1]) {
-        const port = parseInt(match[1]);
-        if (port > 0 && port <= 65535) return port;
-    }
-    return null;
-}
-
-function longestCommonPathSegments(path1: string, path2: string) {
-    if (path1 === path2) {
-        return path1;
-    }
-
-    const segments1 = path1.split('/').filter(s => s !== '');
-    const segments2 = path2.split('/').filter(s => s !== '');
-
-    let commonSegments = [];
-    const minLength = Math.min(segments1.length, segments2.length);
-
-    for (let i = 0; i < minLength; i++) {
-        if (segments1[i] === segments2[i]) {
-            commonSegments.push(segments1[i]);
-        } else {
-            break;
-        }
-    }
-
-    if (commonSegments.length === 0) {
-        return '/';
-    }
-
-    const result = '/' + commonSegments.join('/');
-
-    if (path1.endsWith('/') && commonSegments.length === segments1.length) {
-        return result + '/';
-    }
-
-    return result;
+function applicationPath(pathname: string) {
+    return pathname.startsWith(scope) ? pathname.slice(scope.length - 1) : pathname;
 }
 
 async function buildFetchInit(event: FetchEvent, { envelope = false } = {}) {
@@ -316,14 +280,16 @@ function copyReadableResponse(response: Response, request: Request) {
     });
 }
 
-function tunnelURL(browserURL: URL, method: string) {
-    const port = extractPortFromScope(scope, urlTemplate);
-    if (!port) throw new Error('Cannot resolve tunnel port from scope');
-    let remainder = browserURL.pathname.slice(scope.endsWith('/') ? scope.length - 1 : scope.length);
-    if (!remainder.startsWith('/')) remainder = '/' + remainder;
-    remainder += querySuffix(browserURL);
+function rewrittenResponse(response: Response, body: BodyInit, type: string) {
+    const headers = new Headers(response.headers);
+    for (const name of [documentHeader, 'content-length', 'content-encoding', 'etag']) headers.delete(name);
+    headers.set('content-type', type.split(';')[0] + '; charset=utf-8');
+    return new Response(body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function tunnelURL(browserURL: URL, method: string, port: number) {
     const url = new URL(`./proxy/${port}`, scriptUrl);
-    url.searchParams.set('u', remainder);
+    url.searchParams.set('u', applicationPath(browserURL.pathname) + querySuffix(browserURL));
     if (needsMethodOverride(method)) url.searchParams.set('m', method);
     return url;
 }
@@ -392,31 +358,10 @@ async function fetchWithBrowserRedirects(event: FetchEvent, transportURL: URL, u
 const SubpathHandler = {
     handleFetch(event: FetchEvent) {
         const url = new URL(event.request.url);
-
-        let finalPathname = url.pathname;
-        let needsProcessing = false;
-
-        if (decodeDepth > 0 && hasEncodedChars(finalPathname)) {
-            finalPathname = encodeProxyPath(finalPathname, decodeDepth);
-            needsProcessing = true;
-        }
-
-        const commonPath = longestCommonPathSegments(scope, finalPathname);
-        if (commonPath !== scope) {
-            finalPathname = finalPathname.replace(commonPath, scope);
-            needsProcessing = true;
-        }
-
-        if (!needsProcessing) return;
-
-        url.pathname = finalPathname;
-        const correctedUrl = url.href;
-
-        return (async () => {
-            const init = await buildFetchInit(event);
-            // Relative imports resolve against the final response URL.
-            return await fetch(correctedUrl, init);
-        })();
+        const path = scope.slice(0, -1) + encodeProxyPath(applicationPath(url.pathname), decodeDepth);
+        if (path === url.pathname) return;
+        url.pathname = path;
+        return buildFetchInit(event).then(init => fetch(url.href, init));
     }
 };
 
@@ -425,28 +370,21 @@ const TunnelHandler = {
         const continuation = methodContinuation(event);
         const url = new URL(continuation || event.request.url);
 
-        if (!continuation && /\/proxy\/\d+$/.test(url.pathname)) {
+        if (!continuation && proxyPort && url.pathname === scope.slice(0, -1)) {
             return;
         }
 
         const pathname = url.pathname;
         const override = needsMethodOverride(event.request.method);
-        const commonPath = longestCommonPathSegments(scope, pathname);
-        const pathIncomplete = commonPath !== scope;
-
-        if (!pathIncomplete && !hasEncodedChars(pathname) && !override && !continuation) {
+        if (pathname.startsWith(scope) && !hasEncodedChars(pathname) && !override && !continuation) {
             return;
         }
 
-        const port = extractPortFromScope(scope, urlTemplate);
-        if (!port) {
-            console.error('[Tunnel] Cannot resolve port:', scope, urlTemplate);
-            return;
-        }
+        const port = proxyPort;
+        if (!port) throw new Error('Tunnels require the built-in proxy');
 
         // Encode only the tunnel envelope. Keep the application query intact.
-        url.pathname = pathIncomplete ? pathname.replace(commonPath, scope) : pathname;
-        const proxyUrl = tunnelURL(url, event.request.method);
+        const proxyUrl = tunnelURL(url, event.request.method, port);
 
         if (override || continuation) return fetchWithBrowserRedirects(event, proxyUrl, proxyUrl.searchParams.get('u')!, port, continuation);
 
@@ -512,7 +450,7 @@ self.addEventListener('message', (event) => {
         }
 
         if (!message.data?.strategy) throw new TypeError('Missing proxy strategy');
-        const config = normalizeConfiguration(message.data);
+        const config = scopeConfiguration(message.data);
         const initialize = message.type === 'INITIALIZE';
         if (initialize && message.visit && /^[\w-]{22}$/.test(message.visit)) {
             if (!event.source || !('type' in event.source) || event.source.type !== 'window' || !event.source.url.startsWith(self.registration.scope)) throw new Error('Invalid startup client');
@@ -526,7 +464,7 @@ self.addEventListener('message', (event) => {
                 headers: { 'X-Proxy-Expires': String(now + 86400000) }
             }), new Response(event.source.id));
         }
-        if (initialize && !configurationError && strategy !== 'none') {
+        if (initialize && !configurationError && strategy !== 'none' && config.builtin === !!proxyPort) {
             reply({ ok: true });
             return;
         }
@@ -544,7 +482,7 @@ self.addEventListener('message', (event) => {
         configurationError = undefined;
         if (config.strategy === 'none') await self.registration.unregister();
         reply({ ok: true });
-        return changed && !initialize;
+        return changed && !initialize && message.reload !== false;
     });
     configurationQueue = operation.catch(error => {
         console.error('[SW] Configuration failed:', error);
@@ -558,6 +496,8 @@ self.addEventListener('message', (event) => {
 });
 
 self.addEventListener('fetch', event => {
+    // Let the browser preserve the request destination when no mode is active.
+    if (strategy === 'none') return;
     const urlStr = event.request.url;
     if (!(urlStr.startsWith('http://') || urlStr.startsWith('https://'))) {
         return;
@@ -582,10 +522,11 @@ self.addEventListener('fetch', event => {
     // Register respondWith synchronously, even while restoring configuration.
     const pending = configurationQueue;
     const response = awaitConfiguration(pending).then(async () => {
-        if (event.request.mode === 'navigate' && event.request.method === 'GET' && event.resultingClientId) {
+        if (strategy === 'none') return fetch(event.request);
+        if (proxyPort && event.request.mode === 'navigate' && event.request.method === 'GET' && event.resultingClientId) {
             return firstNavigation(event);
         }
-        if (strategy !== 'none' && !await isApplicationClient(event)) return fetch(event.request);
+        if (!await isApplicationClient(event)) return fetch(event.request);
         // Bridge requests already target the gateway endpoint.
         if (wsFallback && event.request.headers.has('X-Proxy-Toolkit-Bridge') &&
             url.origin + url.pathname === bridgeEndpoint() && url.searchParams.get('ws') === '1' &&
@@ -662,18 +603,19 @@ function handleFetch(event: FetchEvent, visit?: string) {
     if (strategy === 'root') return handleRootFetch(event, visit);
     if (event.request.mode === 'navigate') {
         return (async () => {
-            const init = await buildFetchInit(event);
-            if (visit || standardEntry()) init.cache = 'no-store';
-            init.headers.set('X-Proxy-Toolkit-Navigation', '1');
-            markFirstRequest(init.headers, event, visit);
-            const response = await fetch(event.request.url, init);
+            let response;
+            if (proxyPort) {
+                const init = await buildFetchInit(event);
+                init.cache = 'no-store';
+                init.headers.set('X-Proxy-Toolkit-Navigation', '1');
+                markFirstRequest(init.headers, event, visit);
+                response = await fetch(event.request.url, init);
+            } else response = await fetch(event.request);
             if (response.status === 0 || !await applicationDocument(event, response)) return response;
-            if (strategy === 'none' || !response.ok || !(response.headers.get('content-type') || '').includes('text/html')) return response;
-            return injectNavigationInterceptor(response, event.request);
+            if (!response.ok || !response.body || !/^text\/html\b/i.test(response.headers.get('content-type') || '')) return response;
+            return injectNavigationInterceptor(response);
         })();
     }
-    if (strategy === 'none') return fetch(event.request);
-
     if (strategy === 'tunnel') {
         return TunnelHandler.handleFetch(event) || fetch(event.request);
     } else if (strategy === 'subpath') {
@@ -702,42 +644,26 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
     const markedTarget = event.clientId && (request.destination === 'style' || corsScript(request)
         ? address.resolveRelativeImport(request.url, event.clientId)
         : address.resolveStyleResource(request.url, event.clientId));
-    const continuation = methodContinuation(event);
+    const continuation = proxyPort ? methodContinuation(event) : null;
     const browserURL = continuation ? new URL(address.toPhysical(address.fromResponse(continuation))) : markedTarget || new URL(request.url);
     // Workers use the native module graph without the page runtime.
     const resource: Resource = workerType(request.destination) || request.destination === 'script' || request.destination === 'style'
         ? await canonicalResource(event) : {};
     const { canonical, inspect, worker, frame } = resource;
-    // Worker imports already resolve against the worker entry.
-    if ((corsScript(request) && !worker && !frame && !markedTarget) || !browserURL.pathname.startsWith(scope)) browserURL.pathname = scope + browserURL.pathname.slice(1);
-    const tunnel = slashExtraDecoding && /%2F/i.test(browserURL.pathname);
-    let transportURL = tunnel ? tunnelURL(browserURL, request.method) : new URL(browserURL);
-    if (!tunnel) transportURL.pathname = encodeProxyPath(transportURL.pathname, decodeDepth);
-    const port = extractPortFromScope(scope, urlTemplate);
-    const entry = port ? new URL(`./proxy/${port}`, scriptUrl).pathname : '';
-    const appTransport = entry && entry + '/' === scope;
-    const contextual = appTransport || decodeDepth > 0 || slashExtraDecoding;
-    // Keep navigation URLs visible to gateways that build login redirects.
-    const publicNavigation = appTransport && request.mode === 'navigate' && request.method === 'GET' && !visit && !tunnel &&
-        transportURL.href === request.url && !scope.includes(';');
-    // Import map scopes depend on the final module URL.
-    const relay = typeof canonical !== 'object' && (worker || canonical || corsScript(request));
-    const override = contextual && needsMethodOverride(request.method);
-    if (appTransport && !publicNavigation) {
-        transportURL = address.appTransport(address.fromPhysical(browserURL.href), {
-            depth: decodeDepth, slash: slashExtraDecoding, navigate: request.mode === 'navigate', relay,
+    const logicalScript = corsScript(request) && !worker && !frame && !markedTarget && !resource.mounted;
+    if (logicalScript || !browserURL.pathname.startsWith(scope)) browserURL.pathname = scope + browserURL.pathname.slice(1);
+    // External mounts serve the application directly, including modules and workers.
+    const navigate = request.mode === 'navigate';
+    const publicNavigation = proxyPort && navigate && request.method === 'GET' && !visit &&
+        browserURL.href === request.url && !scope.includes(';') &&
+        !(slashExtraDecoding && /%2F/i.test(browserURL.pathname)) && !(decodeDepth && hasEncodedChars(browserURL.pathname));
+    const relay = !!proxyPort && typeof canonical !== 'object' && (worker || canonical || corsScript(request));
+    const override = proxyPort && needsMethodOverride(request.method);
+    const transportURL = proxyPort && !publicNavigation
+        ? address.appTransport(address.fromPhysical(browserURL.href), {
+            depth: decodeDepth, slash: slashExtraDecoding, navigate, relay,
             ...(visit && { first: visit }), ...(override && { method: request.method })
-        });
-    } else if (!publicNavigation && (contextual || (relay && port))) {
-        if (!port) throw new Error('Cannot resolve root proxy port from scope');
-        if (relay) transportURL = new URL(`./proxy/${port}`, scriptUrl);
-        transportURL = ProxyToolkitCompat.withRootContext(transportURL, {
-            scope, entry,
-            uri: '/' + browserURL.pathname.slice(scope.length) + querySuffix(browserURL),
-            depth: decodeDepth, slash: slashExtraDecoding, navigate: request.mode === 'navigate',
-            ...(override ? { method: request.method } : {}), ...(relay ? { relay: true } : {})
-        });
-    }
+        }) : browserURL;
     let response;
     if (canonical && typeof canonical === 'object') {
         // When CSP blocks a base URL, verify the original bytes in one fetch.
@@ -747,10 +673,9 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
         init.redirect = 'error';
         return copyReadableResponse(await fetch(transportURL, init), request);
     }
-    if (override || continuation || (relay && port)) {
-        if (!port) throw new Error('Cannot resolve redirect port from scope');
+    if (proxyPort && (override || continuation || relay)) {
         response = await fetchWithBrowserRedirects(event, transportURL,
-            '/' + browserURL.pathname.slice(scope.length) + querySuffix(browserURL), port, continuation, { address, browserURL, ...resource });
+            '/' + browserURL.pathname.slice(scope.length) + querySuffix(browserURL), proxyPort, continuation, { address, browserURL, ...resource });
         if (worker && event.resultingClientId && response.ok && !await applicationDocument(event, response)) return response;
         if (inspect && request.integrity && response.ok && response.body &&
             /(?:java|ecma)script/i.test(response.headers.get('content-type') || '')) {
@@ -761,24 +686,26 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
         }
         // Relative imports from blob workers already use application URLs.
         if (override || continuation || canonical || !response.ok || (worker && !request.url.startsWith(self.registration.scope))) return response;
-    } else if (canonical) {
-        return transportURL.href === request.url ? fetch(request) : fetch(transportURL, await buildFetchInit(event));
-    } else if (transportURL.href === request.url && request.mode !== 'navigate') {
+    } else if (transportURL.href === request.url && (!proxyPort || !navigate)) {
         response = await fetch(request);
     } else {
         const init = await buildFetchInit(event);
-        if (visit || (appTransport && request.mode === 'navigate')) init.cache = 'no-store';
+        if (proxyPort && navigate) init.cache = 'no-store';
         markFirstRequest(init.headers, event, visit);
         if (publicNavigation) init.headers.set('X-Proxy-Toolkit-Navigation', scope);
-        else if (!contextual && request.mode === 'navigate') init.headers.set('X-Proxy-Toolkit-Navigation', '1');
         response = await fetch(transportURL.href, init);
     }
     if (response.status === 0) return response;
     if (request.mode === 'navigate' && !await applicationDocument(event, response)) return response;
-    // Unwrap transport metadata only once, even for identically named application parameters.
-    const deliverResponse = () => !contextual && !response.redirected && transportURL.href !== request.url
+    // A redirected, unmodified module uses the platform response URL as its base.
+    if (!proxyPort && canonical && corsScript(request) && !worker && !frame && event.clientId &&
+        response.ok && response.redirected && response.url.startsWith(self.registration.scope)) {
+        await askDocument(await self.clients.get(event.clientId), { type: 'PT_MODULE_REDIRECT', url: response.url });
+    }
+    // Clear the platform URL for unchanged bytes so imports use the original application URL.
+    const deliverResponse = () => !proxyPort && !response.redirected && transportURL.href !== request.url
         ? copyReadableResponse(response, request) : response;
-    if (nullBody(request, response) || response.body === null ||
+    if (canonical || nullBody(request, response) || response.body === null ||
         /^\s*attachment(?:\s*;|\s*$)/i.test(response.headers.get('content-disposition') || '')) return deliverResponse();
 
     const type = (response.headers.get('content-type') || '').toLowerCase();
@@ -817,7 +744,7 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
             function bootstrap() {
                 const config = escape(JSON.stringify({ scope: options.scope, runtimeModuleURL: options.runtimeModuleURL,
                     bridge: bridgeEndpoint(options.contentSecurityPolicy),
-                    styleClient: documentOptions.styleClient, appTransport: !!appTransport, canonical: [...canonical],
+                    styleClient: documentOptions.styleClient, appTransport: !!proxyPort, canonical: [...canonical],
                     importMaps, mapPolicy, encoding, classic: classic.length ? classic : undefined }));
                 return `<script data-pt-internal${sri('compiler')} src="${bootstrapURL('compiler.js')}"></script>` +
                     `<script data-pt-internal${sri('runtime')} src="${bootstrapURL('runtime.js')}" data-config="${config}"></script>`;
@@ -838,11 +765,7 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
         } else {
             body = ProxyToolkitCompat.rewriteCSS(await ProxyToolkitCompat.resourceText(response, resource.encoding, true), options);
         }
-        const headers = new Headers(response.headers);
-        headers.delete(documentHeader);
-        for (const name of ['content-length', 'content-encoding', 'etag']) headers.delete(name);
-        headers.set('content-type', type.split(';')[0] + '; charset=utf-8');
-        return new Response(body, { status: response.status, statusText: response.statusText, headers });
+        return rewrittenResponse(response, body, type);
     } catch (error) {
         console.error('[Root compatibility]', options.url, error);
         return new Response('Root mode cannot process this page.', {
@@ -851,45 +774,19 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
     }
 }
 
-async function injectNavigationInterceptor(response: Response, request: Request) {
+async function injectNavigationInterceptor(response: Response) {
+    let interceptor;
     try {
-        const interceptor = await loadNavigationInterceptor();
-        const htmlText = await response.text();
-
-        const config = { scopeBase: scope, bridge: bridgeEndpoint(response.headers.get('Content-Security-Policy') || '') };
-
-        const scriptTag = `<script>
-window._NavigationInterceptorConfig = ${JSON.stringify(config).replaceAll('<', '\\u003c')};
-${interceptor}
-</script>`;
-
-        let modifiedHTML;
-
-        const headMatch = htmlText.match(/<head(\s[^>]*)?>/);
-        const htmlMatch = htmlText.match(/<html(\s[^>]*)?>/);
-        if (headMatch) {
-            const insertPos = headMatch.index! + headMatch[0].length;
-            modifiedHTML = htmlText.slice(0, insertPos) + scriptTag + htmlText.slice(insertPos);
-        }
-        else if (htmlMatch) {
-            const insertPos = htmlMatch.index! + htmlMatch[0].length;
-            const headSection = `<head>${scriptTag}</head>`;
-            modifiedHTML = htmlText.slice(0, insertPos) + headSection + htmlText.slice(insertPos);
-        }
-        else {
-            const navPath = new URL(request.url).pathname;
-            console.warn(`[SW] Cannot inject navigation script into ${navPath}`);
-            return response;
-        }
-
-        return new Response(modifiedHTML, {
-            status: response.status,
-            statusText: response.statusText,
-            headers: response.headers
-        });
-
+        interceptor = await loadNavigationInterceptor();
     } catch (error) {
-        console.error(`[SW] Navigation injection failed:`, error);
+        console.error('[SW] Navigation injection failed:', error);
         return response;
     }
+    const config = { scopeBase: scope, bridge: bridgeEndpoint(response.headers.get('Content-Security-Policy') || '') };
+    const data = JSON.stringify(config).replaceAll('<', '\\u003c');
+    const script = `<script>window._NavigationInterceptorConfig = ${data};\n${interceptor}\n</script>`;
+    const html = await response.text();
+    // Both html and head may be implicit. Keep the doctype first.
+    const offset = /^(?:\s|<!--[\s\S]*?-->|<!doctype\s[^>]*>|<(?:html|head)(?:\s[^>]*)?>)*/i.exec(html)![0].length;
+    return rewrittenResponse(response, html.slice(0, offset) + script + html.slice(offset), 'text/html');
 }

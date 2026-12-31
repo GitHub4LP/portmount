@@ -61,7 +61,7 @@ function worker(strategy, network, options = {}) {
     },
   }, { filename: 'unified_service_worker.js' });
   handlers.get('message')({
-    data: { type: 'CONFIGURE', data: { strategy, urlTemplate: '/gateway/proxy/{{port}}/', ...options.config } },
+    data: { type: 'CONFIGURE', data: { strategy, builtin: true, ...options.config } },
     ports: [{ postMessage: reply => assert.equal(reply.ok, true) }],
     waitUntil: () => {},
   });
@@ -144,6 +144,20 @@ test('subpath: preserve the original Response and URL', async () => {
   assert.equal(response.url, `${scope}api/items?view=full`);
   assert.equal(await response.text(), 'original');
   assert.equal(sw.calls.length, 1);
+});
+
+test('basic modes strip only a complete mount and preserve the application path', async () => {
+  for (const strategy of ['subpath', 'tunnel', 'hybrid']) {
+    const sw = worker(strategy, () => networkResponse('ok'));
+    for (const path of ['/gateway/items', '/gateway/proxy/30001/items', '/gateway/%2F//items']) {
+      for (const url of [origin + path, scope + path.slice(1)]) {
+        await sw.dispatch(new Request(url + '?q=%2f', { method: 'PATCH' }));
+        const sent = new URL(sw.calls.at(-1).url);
+        if (strategy === 'subpath') assert.equal(sent.href, scope + path.slice(1) + '?q=%2f');
+        else assert.equal(sent.searchParams.get('u'), path + '?q=%2f');
+      }
+    }
+  }
 });
 
 test('tunnel: stream non-redirect responses with status, headers and body intact', { timeout: 2000 }, async () => {

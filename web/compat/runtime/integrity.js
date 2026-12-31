@@ -44,7 +44,7 @@ export function installResourceCatalogue(global, config) {
   const catalogue = resourceCatalogue(config.scope, config.canonical);
   const space = createAddressSpace(config.scope);
   const guards = new Map(), relativeGuards = new Map(), prepared = new WeakSet();
-  const pending = new Set(), modules = new Map();
+  const pending = new Set(), modules = new Map(), redirected = new Set();
   const nativeText = Object.getOwnPropertyDescriptor(global.Node.prototype, 'textContent').get;
   const baseURI = Object.getOwnPropertyDescriptor(global.Node.prototype, 'baseURI').get;
   const localName = Object.getOwnPropertyDescriptor(Element.prototype, 'localName').get;
@@ -207,6 +207,12 @@ export function installResourceCatalogue(global, config) {
   const workers = navigator.serviceWorker;
   workers.addEventListener('message', e => {
     if (e.source !== workers.controller || !e.ports[0]) return;
+    if (e.data?.type === 'PT_MODULE_REDIRECT') {
+      redirected.add(e.data.url);
+      try { config.mapRedirectedModule(e.data.url); }
+      catch (error) { global.console.warn('[Root compatibility]', error); }
+      return e.ports[0].postMessage(null);
+    }
     if (e.data?.type === 'PT_MODULE_IMPORTS') {
       mutations(observer.takeRecords());
       const state = modules.get(e.data.referrer);
@@ -216,19 +222,22 @@ export function installResourceCatalogue(global, config) {
     }
     if (e.data?.type !== 'PT_CANONICAL_RESOURCE') return;
     mutations(observer.takeRecords());
-    const [requested] = e.data.urls, metadata = tokens(e.data.integrity || '');
+    // CSP can prevent adding an import map. Match only a confirmed redirected parent.
+    const mounted = e.data.modulePossible && redirected.has(e.data.referrer) && e.data.urls[0].startsWith(config.scope);
+    const urls = mounted ? [space.fromPhysical(e.data.urls[0]).href, ...e.data.urls] : e.data.urls;
+    const [requested] = urls, metadata = tokens(e.data.integrity || '');
     // Keep the original request digest across redirects. Reject conflicting pins.
     const missing = e.data.modulePossible && !metadata && guards.get(requested);
-    const deny = e.data.modulePossible && (blocked || e.data.urls.some(url => blockedURLs.has(url.split('#', 1)[0])) ||
+    const deny = e.data.modulePossible && (blocked || urls.some(url => blockedURLs.has(url.split('#', 1)[0])) ||
       (missing && !missing.fetchIntegrity) ||
-      [...relativeGuards].some(([expected, refs]) => expected !== metadata && refs.has(requested)));
+      [...relativeGuards].some(([expected, refs]) => expected !== metadata && urls.some(url => refs.has(url))));
     if (deny) return e.ports[0].postMessage('blocked');
-    const canonical = missing ? { integrity: missing.integrity } : e.data.urls.some(url => catalogue.has(url));
+    const canonical = missing ? { integrity: missing.integrity } : urls.some(url => catalogue.has(url));
     const inspect = e.data.modulePossible && pending.size && modules.has(requested);
     const url = requested.split('#', 1)[0];
     const encoding = e.data.destination === 'style' ? config.encoding :
       e.data.modulePossible ? corsClassic.get(url) : classic.get(url) || config.encoding;
-    e.ports[0].postMessage(inspect || encoding ? { canonical, inspect: !!inspect, encoding } : canonical);
+    e.ports[0].postMessage(inspect || encoding || mounted ? { canonical, inspect: !!inspect, encoding, mounted } : canonical);
   });
   workers.startMessages?.();
   return { note, add: catalogue.add, prepareModule };
