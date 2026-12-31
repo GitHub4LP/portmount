@@ -1,7 +1,6 @@
-use crate::App;
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::Path,
     http::{StatusCode, Uri},
 };
 use futures_util::{StreamExt, stream};
@@ -10,9 +9,6 @@ use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{net::TcpStream, time::timeout};
 
-pub async fn info(State(app): State<App>) -> Json<Value> {
-    Json(json!({"port":app.port}))
-}
 pub async fn encoding(uri: Uri) -> Json<Value> {
     Json(json!({"path":uri.path().strip_prefix("/api/test-encoding/").unwrap_or_default()}))
 }

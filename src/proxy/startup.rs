@@ -46,7 +46,8 @@ pub(super) fn cold(req: &Request, r: &Route) -> bool {
         && !h.contains_key("range")
         && !h.contains_key("upgrade")
         && header_str(h, "sec-fetch-mode") == "navigate"
-        && header_str(h, "sec-fetch-dest") == "document"
+        // A service worker forwarding a navigation can reset its destination.
+        && matches!(header_str(h, "sec-fetch-dest"), "document" | "empty")
         && header_str(h, "accept").contains("text/html")
         && !r.navigate
         && !cookies::fields(h).any(|(k, v)| v == "1" && k == format!("__pt_direct_{}", r.port))

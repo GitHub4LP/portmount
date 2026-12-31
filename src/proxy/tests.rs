@@ -103,6 +103,25 @@ fn cookies_follow_owner_and_path() {
     assert_eq!(sent[header::COOKIE], "session=b; session=a");
 }
 
+#[test]
+fn startup_only_handles_document_navigations() {
+    let mut req = request("/proxy/8000/doc");
+    let route = Route::parse(&req).unwrap();
+    req.headers_mut()
+        .insert(header::ACCEPT, HeaderValue::from_static("text/html"));
+    for (mode, dest, expected) in [
+        ("navigate", "document", true),
+        ("navigate", "empty", true),
+        ("navigate", "iframe", false),
+        ("cors", "empty", false),
+    ] {
+        let h = req.headers_mut();
+        h.insert("sec-fetch-mode", HeaderValue::from_static(mode));
+        h.insert("sec-fetch-dest", HeaderValue::from_static(dest));
+        assert_eq!(startup::cold(&req, &route), expected);
+    }
+}
+
 #[tokio::test]
 async fn initial_response_is_bound_to_one_client_and_consumed_once() {
     let visits = startup::FirstVisits::default();
@@ -152,7 +171,7 @@ async fn bridge_roundtrips_text_and_binary_and_removes_closed_session() {
     let upstream = app.local_addr().unwrap().port();
     let service = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = service.local_addr().unwrap().port();
-    let host = tokio::spawn(async move { axum::serve(service, router(port)).await.unwrap() });
+    let host = tokio::spawn(async move { axum::serve(service, router(port, None)).await.unwrap() });
     let echo = tokio::spawn(async move {
         let (stream, _) = app.accept().await.unwrap();
         let mut socket = tokio_tungstenite::accept_async(stream).await.unwrap();

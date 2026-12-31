@@ -9,7 +9,7 @@ const clientSource = readFileSync(join(__dirname, '../build/web/sw_client.js'), 
 const origin = 'https://proxy.test';
 const scope = `${origin}/gateway/proxy/3000/`;
 const config = { strategy: 'subpath', decodeDepth: 0, slashExtraDecoding: false,
-  urlTemplate: '/gateway/proxy/{{port}}/', wsFallback: false };
+  builtin: true, wsFallback: false };
 const tick = () => new Promise(setImmediate);
 function deferred() {
   let resolve;
@@ -25,7 +25,7 @@ function storage() {
     async delete(key) { return entries.delete(key); },
   };
   return { entries, cache, open: async name => {
-    assert.equal(name, 'proxy-toolkit-config-v1');
+    assert.equal(name, 'proxy-toolkit-config-v2');
     return cache;
   } };
 }
@@ -68,18 +68,18 @@ function worker(caches, options = {}) {
       handlers.get('activate')({ waitUntil: promise => waits.push(promise) });
       return Promise.all(waits);
     },
-    message(type, data) {
+    message(type, data, options) {
       const reply = deferred(), waits = [];
       let active = true;
       handlers.get('message')({
-        data: { type, data }, ports: [{ postMessage: reply.resolve }],
+        data: { type, data, ...options }, ports: [{ postMessage: reply.resolve }],
         waitUntil(promise) { assert.ok(active); waits.push(promise); },
       });
       active = false;
       assert.equal(waits.length, 1);
       return { reply: reply.promise, done: Promise.all(waits) };
     },
-    dispatch(url = `${origin}/api/items`, navigate = false) {
+    dispatch(url = `${origin}/api/items`, navigate = false, intercept = true) {
       const request = new Request(url);
       if (navigate) Object.defineProperty(request, 'mode', { value: 'navigate' });
       let active = true, response, count = 0;
@@ -88,7 +88,7 @@ function worker(caches, options = {}) {
         waitUntil() { assert.ok(active); },
       });
       active = false;
-      assert.equal(count, 1, 'respondWith must be synchronous on cold start');
+      assert.equal(count, Number(intercept), 'respondWith must be synchronous on cold start');
       return response;
     },
   };
@@ -122,6 +122,26 @@ test('the first request after restart waits for the saved configuration', async 
   assert.equal(await (await response).text(), 'resource');
   assert.deepEqual(restarted.calls, [`${scope}api/items`]);
   assert.equal((await restarted.message('GET_CONFIG').reply).strategy, 'subpath');
+});
+
+test('an unconfigured worker passes navigation through unchanged', async () => {
+  const sw = worker(storage());
+  await sw.activate();
+  assert.equal(sw.unregisters, 0);
+  sw.dispatch(scope, true, false);
+  assert.equal(sw.calls.length, 0);
+});
+
+test('platform workers ignore cached probes from the PortMount gateway', async () => {
+  const caches = storage(), mount = origin + '/workspace/3000/';
+  await caches.cache.put(mount, new Response(JSON.stringify({
+    strategy: 'subpath', builtin: false, decodeDepth: 1, slashExtraDecoding: true, wsFallback: true,
+  })));
+  const sw = worker(caches, { scope: mount });
+  const saved = await sw.message('GET_CONFIG').reply;
+  assert.deepEqual([saved.decodeDepth, saved.slashExtraDecoding, saved.wsFallback], [0, false, false]);
+  await sw.dispatch(origin + '/items/a%2Fb');
+  assert.deepEqual(sw.calls, [mount + 'items/a%2Fb']);
 });
 
 test('CONFIGURE acknowledges saved changes and processes subsequent messages in order', async () => {
@@ -163,10 +183,10 @@ test('activation reloads settings changed or cleared by the previous worker duri
 
 test('optional settings may be omitted and malformed messages leave the scope untouched', async () => {
   const caches = storage(), sw = worker(caches);
-  await configure(sw, { strategy: 'subpath', urlTemplate: config.urlTemplate });
+  await configure(sw, { strategy: 'subpath' });
   const saved = await caches.entries.get(scope).clone().text();
   for (const data of [undefined, {}, { strategy: 'other' }, { ...config, decodeDepth: 9 },
-    { ...config, wsFallback: 'false' }, { ...config, urlTemplate: 42 }]) {
+    { ...config, wsFallback: 'false' }, { ...config, builtin: 42 }]) {
     assert.equal((await sw.message('CONFIGURE', data).reply).ok, false);
   }
   assert.equal(sw.unregisters, 0);
@@ -250,6 +270,26 @@ test('only controlled windows reload and their requests do not block the configu
   assert.equal(sw.refreshes[0].includeUncontrolled, undefined);
   await configure(sw);
   assert.equal(navigations, 1, 'unchanged settings must not trigger a reload');
+  await sw.message('CONFIGURE', { strategy: 'none' }, { reload: false }).done;
+  assert.equal(sw.unregisters, 1);
+  assert.equal(navigations, 1, 'removing a port must not start a direct visit');
+});
+
+test('templates identify exactly one same-origin application directory', async () => {
+  const { normalizeTemplate, portFromScope } = await import('../web/paths.ts');
+  const base = origin + '/tools/pm/';
+  for (const template of ['/proxy/{{port}}/', '/{{port}}/', '/a.b/p-{{port}}/app/']) {
+    assert.equal(normalizeTemplate(origin + template.slice(0, -1), base), template);
+    const path = template.replace('{{port}}', '8188');
+    assert.equal(portFromScope(path, template), 8188);
+    for (const other of ['/other' + path, path + 'nested/', path.replace('8188', '65536')]) {
+      assert.equal(portFromScope(other, template), null);
+    }
+  }
+  for (const input of ['https://other.test/{{port}}/', '//other.test/{{port}}', '/{{port}}/../',
+    '/?port={{port}}', '/p/{{port}}#frag', '/{{port}}/{{port}}/', '/%2f/{{port}}']) {
+    assert.equal(normalizeTemplate(input, base), null);
+  }
 });
 
 test('the client requires a positive acknowledgment and unregisters via CONFIGURE none', async () => {
@@ -287,6 +327,7 @@ test('concurrent first visits wait for script identity and leave other workers a
     vm.runInNewContext(clientSource, { window, navigator: { serviceWorker },
       location: new URL(origin + '/gateway/'), URL, setTimeout, clearTimeout });
     await assert.rejects(window.SwClient.registerServiceWorker(script, '/'), /^Error: Cannot register at the site root$/);
+    await assert.rejects(window.SwClient.registerServiceWorker(script, '/gateway/'), /PortMount service/);
     const pending = window.SwClient.registerServiceWorker(script, scope);
     await tick();
     assert.equal(installs, 0);

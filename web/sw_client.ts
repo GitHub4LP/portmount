@@ -1,4 +1,4 @@
-import { encodeLayers } from './paths.ts';
+import { defaultTemplate, encodeLayers, normalizeTemplate, portFromScope } from './paths.ts';
 import { CONFIG_CACHE, isStrategy, normalizeConfiguration } from './protocol.ts';
 import type { Acknowledgement, Command, Configuration, FirstDocument, Strategy } from './protocol.ts';
 
@@ -65,8 +65,8 @@ async function detectProxyEncoding(testEndpoint: string, options: ProbeOptions =
 }
 
 // Probe the gateway only. Never retry a rejected application handshake.
-async function detectWsFallback(base: string, template: string) {
-  const key = 'ws_support_' + template;
+async function detectWsFallback(base: string) {
+  const key = 'ws_support_' + base + '/api/ws-probe';
   try {
     const cached = sessionStorage.getItem(key);
     if (cached !== null) return cached === 'false';
@@ -92,10 +92,11 @@ async function detectWsFallback(base: string, template: string) {
   return !supported;
 }
 
-async function detectTransport(base: string, template: string) {
+async function detectTransport(base: string) {
+  const endpoint = base + '/api/test-encoding';
   const [encoding, wsFallback] = await Promise.all([
-    detectProxyEncoding(base + '/api/test-encoding', { cacheKey: 'encoding_' + template }),
-    detectWsFallback(base, template)
+    detectProxyEncoding(endpoint, { cacheKey: 'encoding_' + endpoint }),
+    detectWsFallback(base)
   ]);
   return { ...encoding, wsFallback };
 }
@@ -137,6 +138,7 @@ async function registerServiceWorker(scriptUrl: string, scope: string, existing?
   const target = new URL(scope, location.href);
   const base = new URL('.', new URL(scriptUrl, location.href)).href.slice(0, -1);
   if (target.pathname === '/') throw new Error('Cannot register at the site root');
+  if ((base + '/').startsWith(target.href)) throw new Error('Cannot register over the PortMount service');
   const current = existing || await registrationFor(target.href);
   if (current?.scope === target.href && !ownsRegistration(current, base)) {
     throw new Error('Another service worker owns this scope');
@@ -205,7 +207,7 @@ function getServiceWorkerConfig(worker: ServiceWorker, timeout = 3000) {
   return sendCommand(worker, { type: 'GET_CONFIG' }, timeout);
 }
 
-async function unregisterServiceWorker(scope: string) {
+async function unregisterServiceWorker(scope: string, { reload = true } = {}) {
   if (!('serviceWorker' in navigator)) {
     return false;
   }
@@ -219,7 +221,10 @@ async function unregisterServiceWorker(scope: string) {
     for (const registration of registrations) {
       if (registration.scope === target.href && ownsRegistration(registration, base)) {
         if (registration.active) {
-          return await configureServiceWorker(registration.active, { strategy: 'none' });
+          // Reloading a removed port would start a new direct visit.
+          const data = normalizeConfiguration({ strategy: 'none' });
+          const reply = await sendCommand(registration.active, { type: 'CONFIGURE', data, reload }, 5000);
+          return reply?.ok === true;
         }
         const cache = await caches.open(CONFIG_CACHE);
         await cache.delete(registration.scope);
@@ -240,60 +245,6 @@ async function getRegistrations(filter?: (registration: ServiceWorkerRegistratio
 
   const registrations = await navigator.serviceWorker.getRegistrations();
   return filter ? registrations.filter(filter) : registrations;
-}
-
-function hasSubpath(template: string) {
-  if (!template) return false;
-
-  let path;
-  if (template.startsWith('http://') || template.startsWith('https://')) {
-    try {
-      const url = new URL(template.replace('{{port}}', '8080'));
-      path = url.pathname;
-    } catch {
-      return false;
-    }
-  } else {
-    path = template;
-  }
-
-  const normalized = path.replace('{{port}}', '').replace(/\/+/g, '/');
-
-  return normalized !== '/' && normalized !== '';
-}
-
-function generateProxyUrl(template: string, port: number) {
-  if (!template) return '';
-  return template.replace('{{port}}', port.toString());
-}
-
-function compileTemplateRegex(template: string) {
-  if (!template) return null;
-
-  const templatePath = extractTemplatePath(template);
-  const escaped = templatePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = escaped.replace('\\{\\{port\\}\\}', '(\\d+)');
-  return new RegExp(pattern);
-}
-
-function extractTemplatePath(template: string) {
-  if (template.startsWith('http://') || template.startsWith('https://')) {
-    const protocolEnd = template.indexOf('://') + 3;
-    const hostEnd = template.indexOf('/', protocolEnd);
-    return hostEnd !== -1 ? template.substring(hostEnd) : '/';
-  }
-  return template.startsWith('/') ? template : '/' + template;
-}
-
-function normalizeUrl(url: string) {
-  try {
-    if (url.startsWith('http')) {
-      return new URL(url).pathname;
-    }
-    return url.startsWith('/') ? url : '/' + url;
-  } catch {
-    return url;
-  }
 }
 
 function directPreference(port: number, scope: string, enabled: boolean) {
@@ -331,11 +282,17 @@ function readPreference(key: string): unknown {
   try { return JSON.parse(localStorage.getItem(key) ?? 'null'); } catch { return null; }
 }
 
-function startupMode(port: number): Strategy {
-  const modes = readPreference('port_strategies');
+function preferenceKeys(template: string, builtin: boolean) {
+  const suffix = (builtin ? ':builtin:' : ':') + template;
+  return { portsKey: 'forwarded_ports' + suffix, strategyKey: 'port_strategies' + suffix };
+}
+
+function startupMode(port: number, base: string): Strategy {
+  const { portsKey, strategyKey } = preferenceKeys(defaultTemplate(base), true);
+  const modes = readPreference(strategyKey);
   const selected: unknown = modes && typeof modes === 'object' ? Reflect.get(modes, port) : null;
   if (selected != null) return isStrategy(selected) ? selected : 'root';
-  const ports = readPreference('forwarded_ports');
+  const ports = readPreference(portsKey);
   return Array.isArray(ports) && ports.includes(port) ? 'none' : 'root';
 }
 
@@ -345,7 +302,7 @@ async function openApplication(script: HTMLOrSVGScriptElement) {
   if (!ptPort || !ptPath || !proof || !id) throw new Error('Missing startup data');
   const port = Number(ptPort);
   const mount = startupMount(location.pathname, ptPath);
-  const strategy = startupMode(port);
+  const strategy = mount ? startupMode(port, mount.base) : 'none';
   const clean = location.href;
   const bind = async (target: string) => {
     const endpoint = new URL(target); endpoint.hash = ''; endpoint.search = '__pt_start=bind';
@@ -375,8 +332,7 @@ async function openApplication(script: HTMLOrSVGScriptElement) {
   const registration = await registerServiceWorker(workerURL, scope, existing);
   const active = registration.active;
   if (!active || active.state !== 'activated') throw new Error('Service worker is inactive');
-  const template = mount.base + '/proxy/{{port}}/';
-  const transport = await detectTransport(mount.base, template);
+  const transport = await detectTransport(mount.base);
   navigator.serviceWorker.addEventListener('message', (event: MessageEvent<FirstDocument>) => {
     if (event.source && 'scriptURL' in event.source && event.source.scriptURL === workerURL &&
         event.data?.type === 'FIRST_DOCUMENT' && event.data.id === id) {
@@ -384,7 +340,7 @@ async function openApplication(script: HTMLOrSVGScriptElement) {
     }
   });
   navigator.serviceWorker.startMessages();
-  if (!await configureServiceWorker(active, { ...transport, strategy, urlTemplate: template }, 5000, id)) {
+  if (!await configureServiceWorker(active, { ...transport, strategy, builtin: true }, 5000, id)) {
     throw new Error('Service worker did not confirm configuration');
   }
   const end = clean.indexOf('#'), base = end < 0 ? clean : clean.slice(0, end);
@@ -395,7 +351,8 @@ export const SwClient = {
   detectProxyEncoding, detectTransport,
 
   workerScript,
-  isToolkitWorker,
+  ownsRegistration,
+  preferenceKeys,
   registerServiceWorker,
   configureServiceWorker,
   getServiceWorkerConfig,
@@ -403,11 +360,9 @@ export const SwClient = {
   getRegistrations,
   directPreference,
 
-  hasSubpath,
-  generateProxyUrl,
-  compileTemplateRegex,
-  extractTemplatePath,
-  normalizeUrl
+  defaultTemplate,
+  normalizeTemplate,
+  portFromScope
 };
 
 declare const module: { exports: unknown } | undefined;

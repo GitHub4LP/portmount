@@ -215,6 +215,12 @@ export function installExecution({ global, runtime, config, logicalBase, record,
       nativeRemove.call(companion);
     }
   }
+  config.mapRedirectedModule = url => {
+    if (config.appTransport || !url.startsWith(config.scope) || restricted('script', hasScriptPolicy)) return;
+    // Restrict the mapping to the final module so its sibling and root imports share one URL.
+    const scopes = { [url]: { [config.scope]: global.location.origin + '/' } };
+    nativeRemove.call(appendImportMap(JSON.stringify({ scopes })));
+  };
   function compile(source, context, previous) {
     if (!context) return source;
     if (context.map) {
