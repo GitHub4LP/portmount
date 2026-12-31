@@ -355,14 +355,7 @@ import { bridgeWebSocket } from '../../websocket.js';
   }
 
   // Keep author text separate from browser-facing attributes.
-  const rules = {
-    a: { href: 'href' }, area: { href: 'href' }, base: { href: 'href' },
-    form: { action: 'action' }, button: { formaction: 'formAction' },
-    input: { src: 'src', formaction: 'formAction' }, img: { src: 'src' },
-    script: { src: 'src' }, link: { href: 'href' }, iframe: { src: 'src' },
-    source: { src: 'src' }, audio: { src: 'src' }, video: { src: 'src', poster: 'poster' },
-    object: { data: 'data' }, embed: { src: 'src' }, track: { src: 'src' },
-  };
+  const rules = toolkit.urlAttributes;
   const navigationTags = new Set(['a', 'area', 'form', 'button', 'input']);
   const selector = Object.keys(rules).join(',');
   function subject(element, attribute) {
@@ -379,6 +372,7 @@ import { bridgeWebSocket } from '../../websocket.js';
     return element.localName === 'base' || (['action', 'formaction'].includes(attribute) && raw === '') ? logicalLocation() : base;
   }
   function attributePhysical(element, attribute, raw, base) {
+    if (attribute.endsWith('srcset')) return toolkit.rewriteSrcset(raw, base, space);
     if (['src', 'poster', 'data'].includes(attribute) && raw.trim() === '') return raw;
     if (toolkit.usesLogicalScriptURL(element.localName, name => nativeGet.call(element, name))) return resolve(raw, base);
     return physicalReference(raw, attributeBase(element, attribute, raw, base));
@@ -417,7 +411,7 @@ import { bridgeWebSocket } from '../../websocket.js';
     const value = record(element, attribute);
     if (value.raw !== null) {
       const url = attributePhysical(element, attribute, value.raw, base);
-      if (loading && (element.localName === 'script' || element.localName === 'link')) canonical?.prepareModule(url, element);
+      if (loading && (element.localName === 'script' || element.localName === 'link' && attribute === 'href')) canonical?.prepareModule(url, element);
       write(element, attribute, value, url);
     }
     return value;
@@ -466,6 +460,7 @@ import { bridgeWebSocket } from '../../websocket.js';
           const native = descriptor.get.call(this);
           if (!subject(this, attribute)) return native;
           const value = record(this, attribute);
+          if (attribute.endsWith('srcset')) return value.raw ?? native;
           if (value.raw === null) return native ? space.fromPhysical(native).href : native;
           return resolve(value.raw, attributeBase(this, attribute, value.raw, logicalBase()));
         },

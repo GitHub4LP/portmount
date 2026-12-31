@@ -7,6 +7,7 @@ import { analyze } from 'eslint-scope';
 import { protectedImports, rewriteJavaScript, rewriteWorkerImports, rewriteDataWorker } from './javascript.js';
 import { createAddressSpace, withRootContext } from '../address.ts';
 import { lowerOptionalChains } from './chains.js';
+import { embedSources, originalSource } from './function-source.js';
 
 const options = { url: 'https://app.test/dir/main.js', scope: 'https://app.test/gate/proxy/3000/',
   runtimeModuleURL: 'https://app.test/gate/compat/runtime.mjs' };
@@ -418,12 +419,65 @@ test('network context restores only response URLs, preserving business query and
   assert.equal(address.fromResponse(padded).href, address.fromPhysical(padded).href);
 });
 
-test('WASM preserves evaluation order, receivers, short-circuiting and Unicode offsets', async () => {
+async function wasmCompiler() {
   const { readFile } = await import('node:fs/promises');
   const file = name => readFile(new URL('../../../build/web/compat/' + name, import.meta.url));
   const wasm = vm.runInThisContext('(() => { ' + await file('rewriter.js') + ';return wasm_bindgen; })()');
   wasm.initSync({ module: await file('rewriter.wasm') });
-  const compile = source => wasm.rewrite(source, options.url, true, '{}', options.runtimeModuleURL);
+  return source => wasm.rewrite(source, options.url, true, '{}', options.runtimeModuleURL);
+}
+
+test('both compilers restore nested functions, arrows and methods verbatim', async () => {
+  const wasm = await wasmCompiler();
+  const source = `const text = '中文🦀';
+    function outer(a = () => location.pathname) {
+      /* 🦀 | ~2a; */ return b => a()?.slice(b)
+    }
+    class C { static /* note */ async * read() { yield location.href }
+      static // note\u2028 second() { return location.href } }
+    const obj = { get path() { return this.url }, run(x) { return x.value } };
+    const plain = () => 42;
+    result = [outer, outer(), C, C.read, C.second, obj.run, plain]`.replaceAll('\n', '\r\n');
+  function read(code) {
+    const context = { __proxyToolkitRuntime: { ...callStubs(), value: v => v, wrap: v => v } };
+    vm.runInNewContext(code, context);
+    return Array.from(context.result, fn => Function.prototype.toString.call(fn));
+  }
+  const expected = read(source);
+  for (const output of [rewriteJavaScript(source, options), embedSources(source, wasm(source), true)]) {
+    const actual = read(output);
+    assert.notEqual(actual[0], expected[0]);
+    assert.equal(actual.at(-1), expected.at(-1));
+    assert.deepEqual(actual.map(originalSource), expected);
+  }
+});
+
+test('source markers reuse unchanged Unicode text without consuming nested functions or escapes', async () => {
+  const wasm = await wasmCompiler();
+  const prefix = 'function 示例(参数 = "🦀") {\r\n  /* ' + 'header '.repeat(80) + '*/';
+  const source = prefix + '\n  const inner = () => location.href;\n  return 参数 + inner()' +
+    '\n  /* ~0~z|*<>\0\r\u2028\u2029\n' + ' '.repeat(40) + '*/\n}';
+  for (const output of [rewriteJavaScript(source, options), embedSources(source, wasm(source), true)]) {
+    const context = { __proxyToolkitRuntime: {} };
+    vm.runInNewContext(output, context);
+    const compiled = String(context.示例);
+    assert.equal(compiled.split('header ').length, 81);
+    assert.equal(originalSource(compiled), source);
+  }
+});
+
+test('function source metadata leaves application text and unchanged scripts alone', () => {
+  const literal = '/*@pt 1:2:3*/ /*@ptf:fake:0:data*/';
+  const source = 'function task() { return "' + literal + '" + location.pathname }';
+  const { context } = execute(source);
+  assert.equal(originalSource(String(context.task)), source);
+  assert.equal(context.task(), literal + '/logical');
+  const plain = 'function task() { return 42 }';
+  assert.equal(rewriteJavaScript(plain, options), plain);
+});
+
+test('WASM preserves evaluation order, receivers, short-circuiting and Unicode offsets', async () => {
+  const compile = await wasmCompiler();
   const runtime = { ...callStubs(), wrap: v => v, value: v => v, ref, bindReference };
   function run(code) {
     const context = { __proxyToolkitRuntime: runtime, result: null };

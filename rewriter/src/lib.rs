@@ -74,6 +74,9 @@ pub fn rewrite(
     fetch: &str,
     runtime_url: &str,
 ) -> Option<String> {
+    if source.contains("/*@pt ") {
+        return None;
+    }
     let alloc = Allocator::default();
     let kind = if auto {
         SourceType::unambiguous()
@@ -109,6 +112,7 @@ pub fn rewrite(
     let alias = format!("__p{hash:x}");
     let a = alias.as_str();
     let mut out = Edits::default();
+    let mut functions = Vec::new();
     let mut chains = HashSet::new();
     for node in nodes.iter() {
         let k = node.kind();
@@ -139,6 +143,16 @@ pub fn rewrite(
         let ctor = matches!(p, K::NewExpression(n) if n.callee.span() == position);
         let read = !is_object && !called && !ctor && !target(p, position);
         match k {
+            K::Function(f) => {
+                let (span, is_static) = match parent {
+                    K::ObjectMethodProperty(m) if m.value.span == s => (m.span, false),
+                    K::MethodDefinition(m) if m.value.span == s => (m.span, m.r#static),
+                    _ => (s, false),
+                };
+                functions.push((f.body.as_ref()?.span.start, span, is_static));
+            }
+            K::ArrowFunctionExpression(f) => functions.push((f.body.span().start, s, false)),
+            K::Class(c) => functions.push((c.body.span.start, s, false)),
             K::WithStatement(_)
             | K::PrivateFieldExpression(_)
             | K::ImportDeclaration(_)
@@ -225,6 +239,17 @@ pub fn rewrite(
             }
             _ => {}
         }
+    }
+    if out.is_empty() {
+        return Some(source.into());
+    }
+    for (at, span, is_static) in functions {
+        let flag = if is_static { "s" } else { "" };
+        out.replace(
+            at,
+            at,
+            format!("/*@pt {}:{at}:{}{flag}*/", span.start, span.end),
+        );
     }
     let declaration = if program.source_type.is_module() {
         format!(

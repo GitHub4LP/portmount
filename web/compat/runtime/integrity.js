@@ -119,7 +119,15 @@ export function installResourceCatalogue(global, config) {
     for (const url of message.urls) prepareModule(url, null, message);
   }
   const query = Element.prototype.querySelectorAll;
-  const selector = 'script[type],script[integrity][src],link[integrity][href]';
+  const selector = 'script[type],script[charset],script[crossorigin],script[integrity][src],link[integrity][href]';
+  const classic = new Map(), corsClassic = new Map();
+  function noteClassic(url, cors, label) {
+    let encoding = config.encoding || 'utf-8';
+    if (label) try { encoding = new TextDecoder(label).encoding; } catch {}
+    (cors ? corsClassic : classic).set(url.split('#', 1)[0], encoding);
+  }
+  for (const entry of config.classic || []) noteClassic(...entry);
+  const scriptURL = Object.getOwnPropertyDescriptor(global.HTMLScriptElement.prototype, 'src').get;
   function inspectMap(el, wasMap = false, previousText) {
     if (el?.localName !== 'script' || prepared.has(el) || get.call(el, 'src') !== null ||
         (config.styleClient && (get.call(el, 'data-pt-compiled') === config.styleClient ||
@@ -134,7 +142,12 @@ export function installResourceCatalogue(global, config) {
     let tag;
     try { tag = localName.call(el); } catch { return; } // Use the native getter for adopted elements.
     const name = tag === 'script' ? 'src' : tag === 'link' ? 'href' : null;
-    if (name === 'src' && el.isConnected) inspectMap(el);
+    if (name === 'src' && el.isConnected) {
+      inspectMap(el);
+      const cors = get.call(el, 'crossorigin') !== null, label = get.call(el, 'charset');
+      if ((cors || label) && el instanceof global.HTMLScriptElement && get.call(el, 'src') &&
+          get.call(el, 'type')?.trim().toLowerCase() !== 'module') noteClassic(scriptURL.call(el), cors, label);
+    }
     if (!name || !(wasProtected || get.call(el, 'integrity'))) return;
     const ref = get.call(el, name);
     if (ref) catalogue.add(ref);
@@ -212,7 +225,10 @@ export function installResourceCatalogue(global, config) {
     if (deny) return e.ports[0].postMessage('blocked');
     const canonical = missing ? { integrity: missing.integrity } : e.data.urls.some(url => catalogue.has(url));
     const inspect = e.data.modulePossible && pending.size && modules.has(requested);
-    e.ports[0].postMessage(inspect ? { canonical, inspect: true } : canonical);
+    const url = requested.split('#', 1)[0];
+    const encoding = e.data.destination === 'style' ? config.encoding :
+      e.data.modulePossible ? corsClassic.get(url) : classic.get(url) || config.encoding;
+    e.ports[0].postMessage(inspect || encoding ? { canonical, inspect: !!inspect, encoding } : canonical);
   });
   workers.startMessages?.();
   return { note, add: catalogue.add, prepareModule };

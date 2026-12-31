@@ -5,16 +5,18 @@ import { compileScript, type ModuleFetch, type RewriteOptions } from './compiler
 declare const self: ServiceWorkerGlobalScope;
 type AddressSpace = ReturnType<typeof ProxyToolkitCompat.createAddressSpace>;
 type Integrity = { integrity: string };
-type Resource = { canonical?: boolean | Integrity; inspect?: Client | undefined; worker?: boolean; frame?: boolean };
+type Resource = { canonical?: boolean | Integrity; inspect?: Client | undefined; worker?: boolean; frame?: boolean; encoding?: string | undefined };
 type ResourceDecision = boolean | 'blocked' | Integrity;
 type Query =
     | { type: 'PT_FRAME_CLIENTS' | 'PT_BLOB_WORKERS' }
-    | { type: 'PT_CANONICAL_RESOURCE'; urls: string[]; modulePossible: boolean; integrity: string }
+    | { type: 'PT_CANONICAL_RESOURCE'; urls: string[]; modulePossible: boolean; integrity: string; destination: RequestDestination }
     | ({ type: 'PT_MODULE_IMPORTS'; urls: string[]; referrer: string } & ModuleFetch);
-type Reply = ResourceDecision | { canonical: ResourceDecision; inspect: boolean } | string[] | null;
+type Reply = ResourceDecision | { canonical: ResourceDecision; inspect: boolean; encoding?: string } | string[] | null;
 interface DocumentOptions extends RewriteOptions {
     styleClient: string;
     runtimeModuleIntegrity?: string;
+    onEncoding(encoding: string): void;
+    onClassic(url: string, cors: boolean, charset?: string): void;
     onCanonical(ref: string): void;
     onImportMaps(maps: unknown[], policy: unknown): void;
     bootstrap(): string;
@@ -79,7 +81,7 @@ async function canonicalResource(event: FetchEvent): Promise<Resource> {
     const modulePossible = corsScript(request);
     // FetchEvent may omit integrity metadata held by the HTML loader.
     const reply = await askDocument(client, { type: 'PT_CANONICAL_RESOURCE', urls: [request.url],
-        modulePossible, integrity: request.integrity });
+        modulePossible, integrity: request.integrity, destination: request.destination });
     const wrapped = !!reply && typeof reply === 'object' && 'canonical' in reply;
     const decision = wrapped ? reply.canonical : reply;
     const inspect = wrapped && reply.inspect ? client : undefined;
@@ -92,7 +94,7 @@ async function canonicalResource(event: FetchEvent): Promise<Resource> {
         const name = canonicalCachePrefix + event.clientId;
         if (!await caches.has(name) ||
             !await caches.match(await firstRecord('resource', withoutFragment(url.href)), { cacheName: name })) {
-            return { canonical: false, inspect };
+            return { canonical: false, inspect, encoding: wrapped ? reply.encoding : undefined };
         }
     }
     return { canonical: true, inspect };
@@ -798,9 +800,13 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
                 '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
             })[char] ?? char);
             const canonical = new Set<string>();
+            const classic: [string, boolean, string][] = [];
+            let encoding: string | undefined;
             let importMaps: unknown[] | undefined, mapPolicy: unknown;
             const documentOptions: DocumentOptions = {
                 ...options, styleClient: event.resultingClientId || '',
+                onEncoding: label => { if (label !== 'utf-8') encoding = label; },
+                onClassic: (url, cors, charset) => classic.push([url, cors, charset || '']),
                 onCanonical: ref => canonical.add(ref),
                 onImportMaps(maps, policy) { importMaps = maps; mapPolicy = policy; },
                 bootstrap
@@ -812,7 +818,7 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
                 const config = escape(JSON.stringify({ scope: options.scope, runtimeModuleURL: options.runtimeModuleURL,
                     bridge: bridgeEndpoint(options.contentSecurityPolicy),
                     styleClient: documentOptions.styleClient, appTransport: !!appTransport, canonical: [...canonical],
-                    importMaps, mapPolicy }));
+                    importMaps, mapPolicy, encoding, classic: classic.length ? classic : undefined }));
                 return `<script data-pt-internal${sri('compiler')} src="${bootstrapURL('compiler.js')}"></script>` +
                     `<script data-pt-internal${sri('runtime')} src="${bootstrapURL('runtime.js')}" data-config="${config}"></script>`;
             }
@@ -822,13 +828,15 @@ async function handleRootFetch(event: FetchEvent, visit?: string) {
         } else if (script) {
             // A CORS script can be classic or a module at the same URL.
             const moduleFetch = moduleFetchOptions(request, response);
-            const result = await compileScript(await response.text(), {
+            const source = corsScript(request) && !resource.encoding ? await response.text() :
+                await ProxyToolkitCompat.resourceText(response, resource.encoding);
+            const result = await compileScript(source, {
                 ...options, sourceType: corsScript(request) ? 'auto' : 'script', moduleFetch
             }, request, response);
             body = result.body;
             if (inspect) await prepareImports(inspect, request, moduleFetch, result.imports);
         } else {
-            body = ProxyToolkitCompat.rewriteCSS(await response.text(), options);
+            body = ProxyToolkitCompat.rewriteCSS(await ProxyToolkitCompat.resourceText(response, resource.encoding, true), options);
         }
         const headers = new Headers(response.headers);
         headers.delete(documentHeader);

@@ -10,6 +10,13 @@ function moduleKey(key, base, physicalBase) {
 }
 export const hasScriptPolicy = policy => /(?:^|[;,])\s*(?:default-src|script-src(?:-elem)?)(?:\s|[;,]|$)/i.test(policy);
 export const hasBasePolicy = policy => /(?:^|[;,])\s*base-uri(?:\s|[;,]|$)/i.test(policy);
+// Treat other source lists conservatively. The browser still checks the actual base.
+export function restrictsAppBase(policy) {
+  return policy.split(/[;,]/).some(part => {
+    const [name, ...sources] = part.trim().toLowerCase().split(/\s+/);
+    return name === 'base-uri' && !sources.includes("'self'");
+  });
+}
 
 // Include aliases in the first map for browsers that cannot merge maps.
 export function companionText(source, aliases, routes) {

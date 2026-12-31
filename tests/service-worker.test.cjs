@@ -5,8 +5,11 @@ const { createHash } = require('node:crypto');
 const { readFileSync } = require('node:fs');
 const { join } = require('node:path');
 const vm = require('node:vm');
-let addressTools;
-test.before(async () => { addressTools = await import('../web/compat/address.ts'); });
+let addressTools, resourceText;
+test.before(async () => {
+  addressTools = await import('../web/compat/address.ts');
+  ({ resourceText } = await import('../web/compat/rewrite/encoding.js'));
+});
 
 const source = readFileSync(join(__dirname, '../build/web/unified_service_worker.js'), 'utf8');
 const origin = 'https://proxy.test';
@@ -213,7 +216,7 @@ test('tunnel: preserve the app URI and empty query in u without double encoding'
 function rootCompiler(compilations) {
   const rewrite = kind => (source, options) => { compilations.push({ kind, source, ...options }); return source; };
   return {
-    ...addressTools,
+    ...addressTools, resourceText,
     rewriteHTMLResponse: async (response, options) => rewrite('html')(await response.text(), options),
     rewriteJavaScript: rewrite('script'), rewriteCSS: rewrite('style'),
   };

@@ -1,6 +1,7 @@
 import { rewriteJavaScript, rewriteFunctionSource, rewriteEvalSource } from '../rewrite/javascript.js';
+import { originalSource } from '../rewrite/function-source.js';
 import { scriptKind, rewriteEventHandler, handlerScopes, isEventHandler } from '../rewrite/markup.js';
-import { hasScriptPolicy, hasBasePolicy, moduleMapInfo, integrityAliases, companionText } from '../import-integrity.js';
+import { hasScriptPolicy, restrictsAppBase, moduleMapInfo, integrityAliases, companionText } from '../import-integrity.js';
 
 // Prepare source only. Execution and policy checks stay with the browser.
 export function installExecution({ global, runtime, config, logicalBase, record, noteResource, nativeGet, nativeSet, nativeHas, nativeBase, nativeInnerHTML }) {
@@ -138,7 +139,7 @@ export function installExecution({ global, runtime, config, logicalBase, record,
   Object.defineProperty(constructors[0].prototype, 'toString', {
     ...Object.getOwnPropertyDescriptor(constructors[0].prototype, 'toString'),
     value: new Proxy(nativeString, { apply(target, receiver, args) {
-      return functionSources.has(receiver) ? functionSources.get(receiver) : Reflect.apply(target, receiver, args);
+      return functionSources.get(receiver) ?? originalSource(Reflect.apply(target, receiver, args));
     } }),
   });
 
@@ -223,7 +224,7 @@ export function installExecution({ global, runtime, config, logicalBase, record,
       const info = moduleMapInfo(source, config.scope, context.url,
         { prepare: !context.uncertainBase, runtimeModuleURL: config.runtimeModuleURL });
       const { entries, routes } = info;
-      const fixedBase = scriptCSP && restricted('base', hasBasePolicy);
+      const fixedBase = scriptCSP && restricted('base', restrictsAppBase);
       info.fetchIntegrity = fixedBase && !routes && !info.unresolved;
       if (config.noteImportMap?.(info, context.map) === false || (!entries.length && !routes)) return source;
       const ambiguous = context.uncertainBase && entries.some(row => row.logical !== row.native);

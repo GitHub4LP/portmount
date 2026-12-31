@@ -5,6 +5,7 @@ import { lowerOptionalChains, unfinishedChain } from './chains.js';
 import { lowerEvalCalls } from './eval-calls.js';
 import { createLexicalContext } from './lexical-addresses.js';
 import { lowerCallTargets } from './calls.js';
+import { embedSources, hash } from './function-source.js';
 
 function walk(node, visit, parent = null) {
   if (!node || typeof node.type !== 'string') return;
@@ -104,10 +105,23 @@ export async function protectedImports(response, integrity, base) {
   return staticRequests(ast, base);
 }
 
-function hash(text) {
-  let value = 2166136261;
-  for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619);
-  return (value >>> 0).toString(36);
+// Mark original spans before lowering can move or duplicate expressions.
+function markFunctions(source, ast, synthetic) {
+  let prefix = '/*@pt ';
+  while (source.includes(prefix)) prefix += ':';
+  const marks = sourceEdits();
+  walk(ast, (node, parent) => {
+    if (synthetic && parent?.type === 'Program') return;
+    if (!['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression',
+      'ClassDeclaration', 'ClassExpression'].includes(node.type)) return;
+    const method = parent.value === node && (parent.type === 'MethodDefinition' ||
+      (parent.type === 'Property' && (parent.method || parent.kind !== 'init')));
+    const start = method ? parent.start : node.start;
+    const at = node.body.start;
+    const flag = method && parent.static ? 's' : '';
+    marks.insert(at, { kind: 'declaration', value: prefix + start + ':' + at + ':' + node.end + flag + '*/' });
+  });
+  return { prefix, marked: renderEdits(source, marks) };
 }
 
 function rewriteSource(source, options, runtimeIdentifier) {
@@ -123,6 +137,12 @@ function rewriteSource(source, options, runtimeIdentifier) {
     ast = parse(source, { ...parserOptions, sourceType: kind });
   }
   if (kind === 'module') options.onImports?.(staticRequests(ast, url));
+  const original = source;
+  const { prefix, marked } = markFunctions(source, ast, runtimeIdentifier);
+  if (marked !== source) {
+    source = marked;
+    ast = parse(source, { ...parserOptions, sourceType: kind });
+  }
   let parents = new WeakMap();
   const names = new Set();
   const address = createAddressSpace(scope);
@@ -156,7 +176,7 @@ function rewriteSource(source, options, runtimeIdentifier) {
       throw error;
     }
   }
-  let alias = runtimeIdentifier || '__pt_' + hash(url + '\0' + source);
+  let alias = runtimeIdentifier || '__pt_' + hash(url + '\0' + original);
   if (runtimeIdentifier && names.has(runtimeIdentifier)) {
     const error = new SyntaxError('Runtime identifier conflicts with function source');
     error.code = 'PT_RUNTIME_BINDING_COLLISION';
@@ -307,7 +327,8 @@ function rewriteSource(source, options, runtimeIdentifier) {
   }
   // URL-only edits do not need a runtime import.
   for (const [node, reference] of specifiers) replace(node, JSON.stringify(reference));
-  return renderEdits(source, edits);
+  const output = renderEdits(source, edits);
+  return output === marked ? original : embedSources(original, output, false, prefix);
 }
 
 function sourceEdits() {

@@ -4,6 +4,9 @@ use oxc_span::Span;
 #[derive(Default)]
 pub struct Edits(Vec<(u32, i32, u32, String)>);
 impl Edits {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
     pub fn wrap(&mut self, span: Span, left: String, right: impl Into<String>) {
         let order = self.0.len() as i32 + 1;
         self.0.push((span.start, order, span.start, left));
@@ -13,9 +16,6 @@ impl Edits {
         self.0.push((start, 0, end, text.into()))
     }
     pub fn emit(mut self, source: &str, offset: u32, declaration: String) -> Option<String> {
-        if self.0.is_empty() {
-            return Some(source.into());
-        }
         self.replace(offset, offset, declaration);
         self.0.sort_unstable_by_key(|e| (e.0, e.1));
         let mut out = String::with_capacity(source.len() * 2);

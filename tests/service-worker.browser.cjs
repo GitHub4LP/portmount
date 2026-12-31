@@ -80,6 +80,25 @@ async function serve(req, res) {
       <script>window.finishedPath = location.pathname; window.internal = document.body.querySelectorAll('[data-pt-internal]').length;</script>
       <p id="last">完成</p>`);
   }
+  if (logical === '/gallery') return send(res, 200, 'text/html', `<!doctype html>
+    <link rel="preload" as="image" imagesrcset="../pixel.svg?a,b 1x">
+    <picture><source srcset="../pixel.svg?a,b 1x"><img></picture>
+    <img srcset="../pixel.svg?static 1x">`);
+  if (logical.startsWith('/charset/')) {
+    const gbk = text => Buffer.from(text.replaceAll('中文', '\xd6\xd0\xce\xc4'), 'latin1');
+    const js = 'text/javascript';
+    if (logical === '/charset/page') return send(res, 200, 'text/html', gbk(`<!doctype html><meta charset=gbk>
+      <link rel="stylesheet" href="style.css"><p>中文</p><script>window.inlineText = '中文'</script>
+      <script src="inherit.js"></script><script type="module" src="module.js"></script>`));
+    if (logical === '/charset/utf') return send(res, 200, 'text/html; charset=utf-8', `<!doctype html>
+      <link rel="stylesheet" href="style.css"><script src="bom.js"></script>
+      <script charset="gbk" src="inherit.js"></script><script crossorigin src="/charset/header.js"></script>`);
+    if (logical === '/charset/inherit.js') return send(res, 200, js, gbk('window.inherited = "中文"'));
+    if (logical === '/charset/header.js') return send(res, 200, js + '; charset="GBK"', gbk('window.headerText = "中文"'));
+    if (logical === '/charset/bom.js') return send(res, 200, js + '; charset=gbk', '\ufeffwindow.bomText = "中文"');
+    if (logical === '/charset/module.js') return send(res, 200, js + '; charset=gbk', 'window.moduleText = "中文"');
+    if (logical === '/charset/style.css') return send(res, 200, 'text/css', gbk('@charset "GBK"; body::after { content: "中文" }'));
+  }
   if (logical === '/frame/page') return send(res, 200, 'text/html', `<!doctype html><base href="/final/">
     <iframe id="blank"></iframe><iframe id="inline" srcdoc="<img src='/frame/pixel.svg'>
       <script type='module' src='/frame/check.mjs'></script>
@@ -90,6 +109,13 @@ async function serve(req, res) {
   if (logical === '/frame/blocked.js') return send(res, 200, 'text/javascript', 'window.ran = true');
   if (logical === '/worker/page') return send(res, 200, 'text/html', '<!doctype html><title>Workers</title>',
     url.searchParams.has('blocked') ? { 'Content-Security-Policy': "worker-src 'none'" } : {});
+  if (logical === '/worker/source') return send(res, 200, 'text/html', `<!doctype html><meta charset="utf-8">
+    <script>window.inlineTask = n => {\r\nreturn Math.floor(n)\r\n}</script><script src="/worker/source.js"></script>
+    <script type="module" src="/worker/source.mjs"></script>`);
+  if (logical === '/worker/source.js') return send(res, 200, 'text/javascript; charset=utf-8',
+    'const label = "🦀"; function task(){ const round = n => Math.floor(n); postMessage(round(42.5)) }');
+  if (logical === '/worker/source.mjs') return send(res, 200, 'text/javascript',
+    'export function run() { postMessage(Math.floor(42.5)) } window.moduleTask = run');
   if (logical === '/worker/start') return send(res, 302, 'text/plain', '', { Location: '/worker/sub/main.mjs' });
   if (logical === '/worker/cached.mjs') return send(res, 200, 'text/javascript', `
     if (typeof document === 'undefined') {
@@ -268,8 +294,9 @@ async function serve(req, res) {
     if (url.searchParams.has('preload')) tags = `<link rel="modulepreload" href="./static.mjs${suffix}"${sri}>`;
     if (url.searchParams.has('runtime')) tags =
       `<script type="module" src="./assets/dynamic.mjs" integrity="${integrityHash('sha384', dynamicEntry)}"></script>`;
+    const base = url.searchParams.has('self-base') ? "'self'" : "'none'";
     return send(res, 200, 'text/html', `<!doctype html>${map}${tags}`,
-      { 'Content-Security-Policy': `script-src 'self' '${integrityHash('sha256', json)}'; base-uri 'none'; connect-src 'none'` });
+      { 'Content-Security-Policy': `script-src 'self' '${integrityHash('sha256', json)}'; base-uri ${base}; connect-src 'none'` });
   }
   if (logical === '/sri/assets/dynamic.mjs') return send(res, 200, 'application/javascript', dynamicEntry);
   if (logical === '/sri/assets/delayed.mjs') {
@@ -763,6 +790,77 @@ test('root: scripts behave identically with WASM and the JavaScript fallback', a
   assert.notEqual(outputs[0], outputs[1], 'the WASM path must produce distinct output');
 });
 
+test('root: responsive images preserve candidate lists and request the selected URL', { timeout: 30000 }, async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  async function run(base) {
+    const mark = requests.length;
+    await page.goto(base + 'gallery', { waitUntil: 'commit' });
+    await page.waitForSelector('picture', { state: 'attached' });
+    const values = await page.evaluate(async () => {
+      const img = new Image();
+      img.srcset = '../pixel.svg?dynamic 1x';
+      document.body.append(img);
+      const other = new Image();
+      other.setAttribute('srcset', '../pixel.svg?attr 1x');
+      document.body.append(other);
+      const images = [...document.images];
+      await Promise.all(images.map(el => el.decode()));
+      return [document.querySelector('link').imageSrcset, document.querySelector('source').srcset,
+        ...images.map(el => [el.srcset, el.getAttribute('srcset'), new URL(el.currentSrc).pathname, el.naturalWidth])];
+    });
+    return { values, urls: requests.slice(mark).filter(r => r.path.endsWith('/pixel.svg')).map(r => r.url).sort() };
+  }
+  const direct = await run(upstreamOrigin + '/');
+  assert.equal(direct.values.length, 6);
+  assert.deepEqual(await run(origin + prefix), direct);
+});
+
+test('root: HTML, classic scripts and styles respect encodings while modules use UTF-8', { timeout: 30000 }, async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  async function run(base) {
+    const result = [];
+    for (const path of ['page', 'utf']) {
+      await page.goto(base + 'charset/' + path, { waitUntil: 'commit' });
+      await page.waitForFunction(() => !!window.inherited && document.readyState === 'complete');
+      result.push(...await page.evaluate(() => [inherited, getComputedStyle(document.body, '::after').content,
+        ...('inlineText' in window ? [document.querySelector('p').textContent, inlineText, moduleText] : [headerText, bomText])]));
+    }
+    return result;
+  }
+  const direct = await run(upstreamOrigin + '/');
+  assert.deepEqual(direct, ['中文', '"中文"', '中文', '中文', '中文', '中文', '"中文"', '中文', '中文']);
+  assert.deepEqual(await run(origin + prefix), direct);
+});
+
+test('root: serialized functions run in Blob workers without the page runtime', { timeout: 30000 }, async t => {
+  const page = await browser.newPage();
+  t.after(() => page.close());
+  async function run(url) {
+    await page.goto(url, { waitUntil: 'commit' });
+    await page.waitForFunction(() => !!window.moduleTask);
+    return page.evaluate(async () => {
+      const sources = [inlineTask.toString(), Function.prototype.toString.call(task), String(moduleTask)];
+      const code = `postMessage((${sources[0]})(42.5)); (${sources[1]})(); (${sources[2]})();`;
+      const url = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+      const worker = new Worker(url);
+      URL.revokeObjectURL(url);
+      const replies = [];
+      try {
+        await new Promise((resolve, reject) => {
+          worker.onmessage = e => { if (replies.push(e.data) === 3) resolve(); };
+          worker.onerror = e => reject(Error(e.message));
+        });
+        return { sources, replies };
+      } finally { worker.terminate(); }
+    });
+  }
+  const direct = await run(upstreamOrigin + '/worker/source');
+  assert.deepEqual(direct.replies, [42, 42, 42]);
+  assert.deepEqual(await run(origin + prefix + 'worker/source'), direct);
+});
+
 test('root: stream static HTML before scripts while preserving integrity and URL mapping', { timeout: 30000 }, async t => {
   const page = await browser.newPage();
   t.after(() => page.close());
@@ -1218,16 +1316,26 @@ test('root: static dependencies honor parent integrity and preload timing under 
   });
 });
 
+function observeBaseViolations() {
+  window.baseViolations = [];
+  document.addEventListener('securitypolicyviolation', e => {
+    if (e.effectiveDirective === 'base-uri') baseViolations.push(e.blockedURI);
+  });
+}
+
 test('root: a protected module resolves dynamic imports at call time under strict CSP', async t => {
   const page = await browser.newPage(); t.after(() => page.close());
+  await page.addInitScript(observeBaseViolations);
   await page.goto(origin + '/gate/control');
   assert.equal((await configure(page, 'root')).ok, true);
   for (const query of ['runtime', 'runtime&bad', 'runtime&chain&hint', 'runtime&chain&hint&bad',
-    'runtime&chain', 'runtime&chain&bad']) await t.test(query, async () => {
+    'runtime&chain', 'runtime&chain&bad', 'runtime&chain&self-base', 'runtime&chain&self-base&bad',
+    'runtime&chain&self-base&dynamic', 'runtime&chain&self-base&dynamic&bad',
+    'runtime&chain&root', 'runtime&chain&root&bad']) await t.test(query, async () => {
     let direct;
     for (const start of [upstreamOrigin + '/', origin + prefix]) {
       const mark = requests.length;
-      await page.goto(start + 'sri/check?relative&' + query);
+      await page.goto(start + 'sri/check?' + (query.includes('root') ? '' : 'relative&') + query);
       const chain = query.includes('chain');
       const path = chain ? '/sri/first.mjs' : '/sri/dep.mjs';
       const final = chain ? '/sri/final/dep.mjs?q=%2f#part' : path;
@@ -1244,6 +1352,7 @@ test('root: a protected module resolves dynamic imports at call time under stric
       const result = await page.evaluate(async path => [
         await loadModule(path).then(m => m.url, () => 'blocked'), window.depRuns || 0,
       ], path);
+      assert.deepEqual(await page.evaluate(() => window.baseViolations), []);
       assert.deepEqual(result, query.includes('bad') ? ['blocked', 0] : [new URL(final, start).href, 1], start);
       // A failed preload may be retried on import. Compare the full browser request sequence.
       const sequence = requests.slice(mark).filter(r => r.path.startsWith('/sri/') && r.path.endsWith('.mjs') &&
@@ -1314,12 +1423,7 @@ test('root: cross-origin redirects preserve integrity, CORS, credentials and ref
 test('root: import map integrity applies to the resolved module URL', async t => {
   const direct = await browser.newPage(), proxy = await browser.newPage();
   t.after(() => Promise.all([direct.close(), proxy.close()]));
-  for (const page of [direct, proxy]) await page.addInitScript(() => {
-    window.baseViolations = [];
-    document.addEventListener('securitypolicyviolation', e => {
-      if (e.effectiveDirective === 'base-uri') baseViolations.push(e.blockedURI);
-    });
-  });
+  for (const page of [direct, proxy]) await page.addInitScript(observeBaseViolations);
   await proxy.goto(origin + '/gate/control');
   assert.equal((await configure(proxy, 'root')).ok, true);
   for (const [query, expected] of [['?mismatch', 'blocked'], ['', '/sri/map'],

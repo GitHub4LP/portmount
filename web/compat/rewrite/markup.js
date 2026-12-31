@@ -2,19 +2,53 @@ import { parse, parseFragment, Parser } from 'parse5';
 import postcss from 'postcss';
 import valueParser from 'postcss-value-parser';
 import { createAddressSpace, readStyleResource, resourceParameter } from '../address.ts';
-import { hasScriptPolicy, hasBasePolicy, moduleMapInfo, moduleMapPolicy, mixedIntegrityError, integrityAliases, companionText } from '../import-integrity.js';
+import { hasScriptPolicy, hasBasePolicy, restrictsAppBase, moduleMapInfo, moduleMapPolicy, mixedIntegrityError, integrityAliases, companionText } from '../import-integrity.js';
 import { rewriteJavaScript, rewriteHandler } from './javascript.js';
+import { htmlDecoder } from './encoding.js';
 
 const HTML_NAMESPACE = 'http://www.w3.org/1999/xhtml';
 const ORIGINAL_URLS = 'data-pt-urls';
 // CSSOM writes discard leading comments, invalidating the original spelling.
 export const styleAttributePrefix = '/*pt-style*/';
-const urlAttributes = {
-  a: ['href'], area: ['href'], base: ['href'], link: ['href'],
-  script: ['src'], img: ['src'], iframe: ['src'], input: ['src', 'formaction'],
-  form: ['action'], button: ['formaction'], audio: ['src'], video: ['src', 'poster'],
-  source: ['src'], track: ['src'], embed: ['src'], object: ['data'],
+export const urlAttributes = {
+  a: { href: 'href' }, area: { href: 'href' }, base: { href: 'href' },
+  form: { action: 'action' }, button: { formaction: 'formAction' },
+  input: { src: 'src', formaction: 'formAction' }, img: { src: 'src', srcset: 'srcset' },
+  script: { src: 'src' }, link: { href: 'href', imagesrcset: 'imageSrcset' }, iframe: { src: 'src' },
+  source: { src: 'src', srcset: 'srcset' }, audio: { src: 'src' }, video: { src: 'src', poster: 'poster' },
+  object: { data: 'data' }, embed: { src: 'src' }, track: { src: 'src' },
 };
+
+// Only trailing commas separate bare URLs. Leave descriptors and selection to the browser.
+export function rewriteSrcset(value, base, address) {
+  let i = 0, last = 0, result = '';
+  const space = /[\t\n\f\r ]/;
+  while (i < value.length) {
+    while (i < value.length && (space.test(value[i]) || value[i] === ',')) i++;
+    const start = i;
+    while (i < value.length && !space.test(value[i])) i++;
+    let end = i;
+    while (end > start && value[end - 1] === ',') end--;
+    if (start === end) break;
+    const raw = value.slice(start, end);
+    try {
+      const url = address.toReference(raw, base);
+      if (url !== raw) {
+        result += value.slice(last, start) + url;
+        last = end;
+      }
+    } catch {}
+    if (end < i) continue;
+    let parens = false;
+    while (i < value.length) {
+      const c = value[i++];
+      if (c === '(') parens = true;
+      else if (c === ')') parens = false;
+      else if (c === ',' && !parens) break;
+    }
+  }
+  return result + value.slice(last);
+}
 
 function physicalURL(value, base, address) {
   const logical = new URL(value, base).href;
@@ -195,18 +229,22 @@ class DocumentParser extends Parser {
 }
 
 export async function rewriteHTMLResponse(response, options) {
-  if (response.headers.has('content-length') || options.contentSecurityPolicy || options.runtimeModuleIntegrity ||
-      typeof TextDecoderStream === 'undefined') return rewriteHTML(await response.text(), options);
+  const decode = htmlDecoder(response.headers.get('content-type'), options.onEncoding);
+  if (response.headers.has('content-length') || options.contentSecurityPolicy || options.runtimeModuleIntegrity || !response.body) {
+    return rewriteHTML(decode(new Uint8Array(await response.arrayBuffer())), options);
+  }
   const parser = new DocumentParser({ sourceCodeLocationInfo: true });
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  const reader = response.body.getReader();
   const parts = [];
   let sent = 0, pending = '';
   async function next() {
     for (;;) {
-      const { done, value = '' } = await reader.read();
+      const { done, value: chunk } = await reader.read();
+      const value = decode(chunk, done);
+      if (!value && !done) continue;
       parser.tokenizer.write(value, done);
+      if (value) parts.push(value);
       if (done) return { done, value: rewriteHTML(parts.join(''), options, parser.document, sent) };
-      parts.push(value);
       if (parser.buffered) continue;
       pending += value;
       if (parser.ready > sent) {
@@ -309,13 +347,24 @@ export function rewriteHTML(source, options, document, sent = 0) {
     const baseMayChange = uncertain;
     const deferred = attr('async') === undefined && (kind === 'module' || attr('src') !== undefined && attr('defer') !== undefined);
     if (kind && !deferred || node.attrs.some(a => isEventHandler(a.name, node.tagName))) uncertain = true;
-    for (const name of (node.tagName === 'script' && !kind ? [] : urlAttributes[node.tagName] || [])) {
+    const attributes = node.tagName === 'script' && !kind ? null : urlAttributes[node.tagName];
+    for (const name of attributes ? Object.keys(attributes) : []) {
       const attribute = node.attrs.find(item => item.name === name);
       if (!attribute) continue;
       const raw = stored[name] ?? attribute.value;
+      if (name.endsWith('srcset')) {
+        const mapped = rewriteSrcset(raw, base, address);
+        if (mapped !== attribute.value) editAttribute(node, name, mapped);
+        if (mapped !== raw) stored[name] = raw;
+        continue;
+      }
       stored[name] = raw;
       if (['src', 'poster', 'data'].includes(name) && !raw.trim()) continue;
       const business = usesLogicalScriptURL(node.tagName, attr);
+      // The preload scanner can request a script before its DOM node exists.
+      if (kind === 'script' && (business || attr('charset')) && URL.canParse(raw, base)) {
+        options.onClassic?.(business ? new URL(raw, base).href : address.toPhysical(raw, base), business, attr('charset'));
+      }
       // Wait for the actual base to avoid duplicate preloads.
       const needsIntegrity = scriptPolicy && basePolicy && (ownImportMap || baseMayChange) &&
         (kind === 'module' || node.tagName === 'link' && attr('rel')?.toLowerCase().split(/\s+/).includes('modulepreload'));
@@ -373,9 +422,11 @@ export function rewriteHTML(source, options, document, sent = 0) {
         edits.push({ start: location.startTag.endOffset - 1, end: location.startTag.endOffset - 1, text: ' data-pt-pending="text"' });
         continue;
       }
-      const text = rewriteJavaScript(contents, { ...options, url: base, sourceType: kind, inline: true,
+      // Function source sees the HTML parser's normalized line endings.
+      const script = node.childNodes[0]?.value ?? contents;
+      const text = rewriteJavaScript(script, { ...options, url: base, sourceType: kind, inline: true,
         scriptOffset: options.fragment ? undefined : start, baseMayChange });
-      if (text !== contents) edits.push({ start, end, text });
+      if (text !== script) edits.push({ start, end, text });
       if (contents.length && !node.attrs.some(attribute => attribute.name === 'data-pt-compiled')) {
         edits.push({ start: location.startTag.endOffset - 1, end: location.startTag.endOffset - 1, text: ' data-pt-compiled' });
       }
@@ -388,7 +439,7 @@ export function rewriteHTML(source, options, document, sent = 0) {
       }
     }
   }
-  if (!options.fragment) options.onImportMaps?.(maps, { script: scriptPolicy, base: basePolicy });
+  if (!options.fragment) options.onImportMaps?.(maps, { script: scriptPolicy, base: basePolicy && policies.some(restrictsAppBase) });
   const runtimeIntegrity = !ownImportMap && !scriptPolicy && options.runtimeModuleIntegrity;
   if (!options.fragment && (options.bootstrap || runtimeIntegrity)) {
     const head = nodes.find(node => node.tagName === 'head')?.sourceCodeLocation?.startTag;

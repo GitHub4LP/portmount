@@ -16,11 +16,14 @@
 
 [脚本编译器](web/worker/compiler.ts)优先用 [Rust 编写的 WASM 改写器](rewriter/src/)处理外部脚本。它通过 [Oxc](https://oxc.rs/) 分析语法和作用域，按源码字节位置写入修改。遇到未支持的语法或 WebAssembly 不可用时，整份脚本交给 [JavaScript 改写器](web/compat/rewrite/)。内联脚本和页面动态代码也使用后者。
 
+两种改写器都在函数内用注释保存[还原源码所需的片段](web/compat/rewrite/function-source.js)，复用未改动的函数签名和函数体开头。嵌套函数分段保存。页面通过 `Function.prototype.toString()` 生成 Blob Worker 时可取得原始代码。
+
 每次请求独立检查访问权限和完整性。只有源码和编译条件均相同时才复用改写结果，排除 `no-store` 和带完整性摘要的请求。
 
 ### 兼容边界
 
-- 带[完整性摘要](https://www.w3.org/TR/SRI/)的脚本和样式保留原始字节，由浏览器校验。当 [CSP](https://www.w3.org/TR/CSP3/) 同时限制脚本与基址时，运行时才确定目标的动态导入可能无法匹配相对地址的摘要。连续跳转可能因此提前中止，即使目标模块合法。
+- 根路径模式按 BOM、响应头及 HTML 或 CSS 内的编码声明解码，改写后统一输出 UTF-8。未声明编码的页面默认使用 UTF-8。同一地址同时用作带 `crossorigin` 的经典脚本和模块时，浏览器请求可能无法区分两者的编码要求。
+- 带[完整性摘要](https://www.w3.org/TR/SRI/)的脚本和样式保留原始字节，由浏览器校验。[CSP](https://www.w3.org/TR/CSP3/) 未限制基址或明确允许 `'self'` 时，可按应用地址注册原始导入映射。若策略同时限制脚本并设置 `base-uri 'none'`，受保护模块的动态导入可能因相对摘要键而在首跳中止。使用根路径摘要键（如 `/sri/first.mjs`）可避免该差异。
 - 未改写的代码、Worker 中的 `location` 和 `import.meta.url` 可能暴露实际挂载路径。
 - 直接嵌入的同源 `about:blank` 和 `srcdoc` iframe 支持链接地址读取、Fetch 和 XHR。`srcdoc` 内的脚本和样式保留原文。跨源或带 `sandbox` 的子文档不做这项适配。
 - 同源 Worker 和 SharedWorker 支持根路径、相对路径和动态导入。Blob Worker 的请求由 Service Worker 转发。`data:` Worker 导入应用模块需使用绝对 URL，目标须允许跨源访问。

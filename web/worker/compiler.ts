@@ -26,8 +26,9 @@ async function rewriteExternal(source: string, options: ScriptOptions) {
         wasmReady ??= wasm_bindgen({ module_or_path: fetch(new URL('./compat/rewriter.wasm', self.location.href),
             { integrity: ptBootstrapSRI.wasm }) });
         if (!await wasmReady) return;
-        return wasm_bindgen.rewrite(source, options.url, options.sourceType === 'auto',
+        const output = wasm_bindgen.rewrite(source, options.url, options.sourceType === 'auto',
             JSON.stringify(options.moduleFetch), options.runtimeModuleURL);
+        if (output !== undefined) return ProxyToolkitCompat.embedSources(source, output, true);
     } catch (error) {
         wasmReady = false;
         console.warn('[WASM]', error);

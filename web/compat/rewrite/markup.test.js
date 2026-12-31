@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parse, parseFragment } from 'parse5';
 import { rewriteHTML, rewriteHTMLResponse, rewriteCSS, readCSSValue } from './markup.js';
+import { resourceText } from './encoding.js';
 import { createAddressSpace, readStyleResource } from '../address.ts';
 import { resourceCatalogue } from '../runtime/integrity.js';
 import { moduleMapInfo, moduleMapPolicy } from '../import-integrity.js';
@@ -38,6 +39,52 @@ test('stream static HTML while preserving split characters and later scripts', a
   assert.ok(tail.startsWith(options.bootstrap));
   assert.ok(tail.includes(prefix + '/entry.js'));
   assert.equal((await reader.read()).done, true);
+});
+
+test('HTML decoding respects BOM, HTTP and real meta declarations across chunk boundaries', async () => {
+  const gbk = Buffer.from('d6d0cec4', 'hex');
+  const head = '<!--<meta charset=utf-8>--><meta content="text/html; charset=gbk" http-equiv=Content-Type>';
+  const cases = [
+    ['text/html', Buffer.concat([Buffer.from(head + '<p>'), gbk, Buffer.from('</p>')]), head + '<p>中文</p>'],
+    ['text/html; charset=gbk', Buffer.concat([Buffer.from('<meta charset=utf-8>'), gbk]), '<meta charset=utf-8>中文'],
+    ['text/html; charset=gbk', Buffer.from('\ufeff中文'), '中文'],
+    ['text/html; charset=utf-8', Buffer.from('\ufeff中文', 'utf16le'), '中文'],
+    ['text/html; charset=unknown', Buffer.from('中文'), '中文'],
+  ];
+  for (const [type, bytes, expected] of cases) {
+    for (const streamed of [true, false]) {
+      const headers = { 'content-type': type };
+      if (!streamed) headers['content-length'] = String(bytes.length);
+      const body = streamed ? new ReadableStream({ start(controller) {
+        for (const byte of bytes) controller.enqueue(Uint8Array.of(byte));
+        controller.close();
+      } }) : bytes;
+      const output = await rewriteHTMLResponse(new Response(body, { headers }), options);
+      assert.equal(await new Response(output).text(), rewriteHTML(expected, options));
+    }
+  }
+});
+
+test('stylesheet decoding prefers HTTP to @charset and then the document encoding', async () => {
+  const css = (type, bytes) => resourceText(new Response(bytes, { headers: { 'content-type': type } }), 'gbk', true);
+  const text = '@charset "utf-8";/*中文*/';
+  assert.equal(await css('text/css', text), text);
+  assert.equal(await css('text/css; charset=gbk', Buffer.from('@charset "utf-8";/*\xd6\xd0\xce\xc4*/', 'latin1')), text);
+  assert.equal(await css('text/css', Buffer.from('d6d0cec4', 'hex')), '中文');
+});
+
+test('srcset rewrites only candidate URLs and retains their original spelling', () => {
+  const raw = 'data:image/png;base64,AA== 1x,  ../a,b.png 2x,\t/b.png, /c.png bad(1,2), https://other.test/d 400w';
+  const mapped = raw.replace('../a,b.png', prefix + '/a,b.png').replace(' /c.png', ' ' + prefix + '/c.png')
+    .replace('\t/b.png', '\t' + prefix + '/b.png');
+  for (const [tag, name] of [['img', 'srcset'], ['source', 'srcset'], ['link', 'imagesrcset']]) {
+    const source = '<' + tag + ' ' + name + '="' + raw + '">';
+    const output = rewriteHTML(source, { ...options, fragment: true });
+    const [node] = elements(output, true);
+    assert.equal(attr(node, name), mapped);
+    assert.equal(JSON.parse(attr(node, 'data-pt-urls'))[name], raw);
+    assert.equal(rewriteHTML(output, { ...options, fragment: true }), output);
+  }
 });
 
 test('a leading policy, base URL or executable element requires the full document', async () => {
@@ -151,6 +198,19 @@ test('relative references commute with prefix mapping even when the base moves t
     '.%2E/asset.js', '..\\asset.js', '.\t./asset.js', '/asset.js', '//host.test/asset.js']) {
     assert.equal(address.toReference(reference, options.url), address.toPhysical(reference, options.url));
   }
+});
+
+test('every enforced base policy must allow the app base for import maps', () => {
+  function restricted(header, meta = '') {
+    let policy;
+    rewriteHTML(meta && '<meta http-equiv="Content-Security-Policy" content="' + meta + '">',
+      { ...options, contentSecurityPolicy: header, onImportMaps(_, value) { policy = value; } });
+    return policy.base;
+  }
+  assert.equal(restricted("default-src 'self'; base-uri 'self'"), false);
+  assert.equal(restricted("base-uri 'self', base-uri 'none'"), true);
+  assert.equal(restricted("base-uri 'self'", "base-uri 'none'"), true);
+  assert.equal(restricted("script-src 'self'; base-uri https://outside.test"), true);
 });
 
 test('CSP base-uri is preserved by rejecting ambiguous base transformation', () => {
